@@ -1,0 +1,39 @@
+{
+  "version": "2.0",
+  "cities": {
+    "SEO": {
+      "code": "SEO",
+      "name": "서울",
+      "status": "REVIEW_REQUIRED",
+      "round": 0,
+      "road_components": 6,
+      "river_components": 3,
+      "road_fraction": 0.046448,
+      "errors": [
+        "도로망 분리: 6"
+      ],
+      "issues": [
+        "Road network is fragmented into 6 components due to gaps between regional corridors."
+      ],
+      "center": [
+        37.5666791,
+        126.9782914
+      ],
+      "map_sha256": "40e5348776d9a492e63402f83ddaa75698b4ac5a916c13da2a89429a78d0d2f6",
+      "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46090349578",
+      "updated": "2026-11-28T01:04:10Z",
+      "approved_available": false,
+      "reference": true
+    }
+  },
+  "last_run": {
+    "version": "2.0.0",
+    "city": "SEO",
+    "stage": "review_required",
+    "round": 0,
+    "max_rounds": 10,
+    "updated": "2026-11-28T01:04:06Z",
+    "url": "https://github.com/leo1109k-7063/newmap/actions/runs/46090349578",
+    "workflow_result": "failure"
+  }
+}
