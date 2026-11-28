@@ -1,0 +1,162 @@
+name: MAP AUTO 2.0
+on:
+  workflow_dispatch:
+    inputs:
+      codes:
+        description: 'City codes, space separated; blank = list order'
+        default: 'SEO'
+      limit:
+        description: 'Max cities this run (1–100)'
+        default: '1'
+      rounds:
+        description: 'Max AI revisions (0–10)'
+        default: '10'
+      model:
+        description: 'Gemini model ID'
+        default: 'gemini-3.8-flash'
+      publish_only:
+        description: 'Only publish/update management page'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: mapauto-2-production
+  cancel-in-progress: false
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    permissions:
+      contents: write
+    outputs:
+      site_ready: ${{ steps.site.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Initialize output
+        run: mkdir -p generated_maps
+      - uses: actions/cache/restore@v4
+        if: ${{ !inputs.publish_only }}
+        with:
+          path: .map-cache
+          key: map-pbf-cache-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            map-pbf-cache-v2-
+            map-pbf-cache-v1-
+      - name: Install dependencies
+        if: ${{ !inputs.publish_only }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y osmium-tool
+          pip install -r map_auto/requirements.txt
+      - name: Test all map modules
+        if: ${{ !inputs.publish_only }}
+        run: |
+          python -m unittest discover -s map_auto -v
+          python map_auto/test_build.py
+      - name: Build and review with Gemini
+        id: build
+        if: ${{ !inputs.publish_only }}
+        continue-on-error: true
+        env:
+          PBF_URL: ${{ vars.PBF_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ inputs.model }}
+          GEMINI_FALLBACK_MODELS: ${{ vars.GEMINI_FALLBACK_MODELS || 'gemini-3.5-flash-lite' }}
+          CODES: ${{ inputs.codes }}
+          LIMIT: ${{ inputs.limit }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          read -r -a codes <<< "$CODES"
+          city_args=()
+          if [ -f cities.json ]; then city_args=(--cities cities.json); fi
+          python map_auto/run_v2.py --limit "$LIMIT" --rounds "$ROUNDS" "${city_args[@]}" --codes "${codes[@]}"
+      - uses: actions/cache/save@v4
+        if: ${{ always() && !cancelled() && !inputs.publish_only }}
+        with:
+          path: .map-cache
+          key: map-pbf-cache-v2-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && !cancelled() && !inputs.publish_only }}
+        with:
+          name: city-map-drafts
+          path: generated_maps/
+          if-no-files-found: warn
+      - name: Prepare persistent public site
+        id: site
+        if: ${{ always() && !cancelled() }}
+        env:
+          RESULT: ${{ steps.build.outcome }}
+          PUBLISH_ONLY: ${{ inputs.publish_only }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          dest="$RUNNER_TEMP/mapauto-pages"
+          if git ls-remote --exit-code --heads origin mapauto-pages >/dev/null; then
+            git fetch origin refs/heads/mapauto-pages:refs/remotes/origin/mapauto-pages
+            git worktree add --detach "$dest" refs/remotes/origin/mapauto-pages
+          else
+            git worktree add --detach "$dest" HEAD
+            git -C "$dest" switch --orphan mapauto-pages
+          fi
+          if [ "$PUBLISH_ONLY" = true ]; then RUN_URL=''; fi
+          python map_auto/publish_site.py --source generated_maps --target "$dest" --run-url "$RUN_URL" --result "$RESULT"
+          git -C "$dest" add -A
+          if ! git -C "$dest" diff --cached --quiet; then
+            git -C "$dest" commit -m "Publish MAP AUTO results $GITHUB_RUN_ID"
+            git -C "$dest" push origin HEAD:refs/heads/mapauto-pages
+          fi
+          mkdir -p "$RUNNER_TEMP/public-site"
+          git -C "$dest" archive HEAD | tar -x -C "$RUNNER_TEMP/public-site"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Upload Pages site
+        if: ${{ always() && steps.site.outputs.ready == 'true' }}
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: ${{ runner.temp }}/public-site
+      - name: Report unsuccessful generation
+        if: ${{ always() && !inputs.publish_only && steps.build.outcome != 'success' }}
+        run: |
+          echo 'Map generation needs attention. Check artifact and Pages.' >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+  deploy:
+    needs: generate
+    if: ${{ always() && !cancelled() && needs.generate.outputs.site_ready == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+  notify:
+    needs: [generate, deploy]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Optional Discord notification
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GENERATE: ${{ needs.generate.result }}
+          DEPLOY: ${{ needs.deploy.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python - <<'PY'
+          import os,json,urllib.request
+          url=os.environ.get('WEBHOOK','')
+          if not url: print('No Discord webhook configured; GitHub native notifications remain available.'); raise SystemExit(0)
+          if not url.startswith('https://discord.com/api/webhooks/'): print('Invalid Discord webhook URL; skipped.'); raise SystemExit(0)
+          message='MAP AUTO 2.0\n제작: '+os.environ['GENERATE']+' / 배포: '+os.environ['DEPLOY']+'\n'+os.environ['RUN_URL']
+          req=urllib.request.Request(url,data=json.dumps({'content':message,'allowed_mentions':{'parse':[]}}).encode(),headers={'Content-Type':'application/json','User-Agent':'MapAuto/2.0'})
+          try:
+              with urllib.request.urlopen(req,timeout=20) as r: print('Discord status:',r.status)
+          except Exception: print('Discord notification failed; check webhook settings.')
+          PY

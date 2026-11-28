@@ -1,0 +1,6 @@
+.map-cache/
+generated_maps/
+__pycache__/
+*.pyc
+.env
+*.bak

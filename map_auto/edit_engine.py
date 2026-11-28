@@ -1,0 +1,231 @@
+"""Persistent, constrained tile editor. AI supplies data commands, never executable code."""
+import collections, copy, heapq, math
+import numpy as np
+from scipy import ndimage as nd
+import build as b
+from connectivity import components, orthogonalize, connected_network
+
+ROAD_CODES=[8,81,82]
+
+def roads(g): return np.isin(g,ROAD_CODES)
+def water(g): return np.isin(g,[2,81])
+def near(m,n=1): return nd.binary_dilation(m,structure=b.CROSS,iterations=n) if n else m.copy()
+
+def shortest(start,goal,allowed,preferred,max_new=8,limit=120):
+    """Bounded 4-neighbor path, minimizing invented cells first. No arbitrary water crossing."""
+    if not start.any() or not goal.any(): return []
+    # Restrict search to the vicinity of the target to keep it inexpensive.
+    distance=nd.distance_transform_cdt(~goal,metric='taxicab')
+    allowed=allowed & (distance<=limit)
+    start=start & allowed; goal=goal & allowed
+    h,w=start.shape; n=h*w
+    sf=start.ravel(); gf=goal.ravel(); af=allowed.ravel(); pf=preferred.ravel()
+    d=np.full(n,2**30,np.int32); steps=np.full(n,2**30,np.int32); parent=np.full(n,-1,np.int32)
+    frontier=start&near(allowed&~start); seeds=np.flatnonzero(frontier.ravel())
+    d[seeds]=0; steps[seeds]=0
+    heap=[(0,0,int(i)) for i in seeds]; heapq.heapify(heap)
+    while heap:
+        invented,dist,i=heapq.heappop(heap)
+        if (invented,dist)!=(d[i],steps[i]): continue
+        if gf[i]:
+            path=[]
+            while i>=0:
+                path.append(divmod(i,w)); i=int(parent[i])
+            return path[::-1]
+        if dist>=limit: continue
+        y,x=divmod(i,w)
+        for j in (i-w if y else -1,i+w if y<h-1 else -1,i-1 if x else -1,i+1 if x<w-1 else -1):
+            if j<0 or not af[j]: continue
+            a=invented+int(not pf[j]); z=dist+1
+            if a>max_new or (a,z)>=(d[j],steps[j]): continue
+            d[j]=a; steps[j]=z; parent[j]=i; heapq.heappush(heap,(a,z,j))
+    return []
+
+class Editor:
+    def __init__(self,grid,terrain,frame,airports,notes=(),errors=()):
+        self.grid=grid.copy(); self.terrain=terrain.copy(); self.airports=copy.deepcopy(airports)
+        self.notes=list(notes); self.initial_errors=list(errors); self.log=[]
+        self.hidden=getattr(frame,'hidden_rivers',np.zeros_like(grid,bool)).copy()
+        self.river_source=getattr(frame,'river_source',water(grid)|self.hidden).copy()
+        self.road_source=getattr(frame,'road_source',roads(grid)).copy()
+        self.corridor=getattr(frame,'road_candidate_corridor',roads(grid)).copy()
+        self.cross=getattr(frame,'road_allowed_crossings',grid==81).copy()|(grid==81)
+        self.mountain=getattr(frame,'road_allowed_mountains',grid==82).copy()|(grid==82)
+        self.facility=np.isin(grid,[5,51,6]); self.facility_grid=grid.copy()
+        self.required_road=roads(grid).copy()  # never erase selected raster route via local commands
+        self.required_water=water(grid).copy()
+        self.road_preferred=self.corridor|self.road_source|roads(grid)
+        # Actual separate drainage systems are allowed. Quantization gaps up to 2 cells
+        # are considered potentially connected only when both sides have source evidence.
+        self.source_water=orthogonalize(self.river_source|self.hidden|self.required_water,self.terrain!=1)
+        self.source_water=nd.binary_closing(self.source_water,structure=b.CROSS,iterations=1)|self.source_water
+        self.source_labels=components(self.source_water)[0]
+    def clone(self):
+        z=copy.copy(self); z.grid=self.grid.copy(); z.required_road=self.required_road.copy(); z.facility=self.facility.copy(); z.facility_grid=self.facility_grid.copy(); z.airports=copy.deepcopy(self.airports); z.details=copy.deepcopy(getattr(self,"details",{})); z.log=copy.deepcopy(self.log); return z
+    def allowed_road(self):
+        return ~self.facility & ((self.terrain==0)|self.cross|self.mountain)
+    def paint_road(self,path):
+        for y,x in path:
+            t=self.terrain[y,x]
+            if t==2 and self.cross[y,x]: self.grid[y,x]=81
+            elif t==3 and self.mountain[y,x]: self.grid[y,x]=82
+            elif t==0 and self.grid[y,x] in (2,81) and self.cross[y,x]: self.grid[y,x]=81
+            elif t==0 and self.grid[y,x] not in (2,81): self.grid[y,x]=8
+            elif t==0 and self.grid[y,x]==81: continue
+            else: raise ValueError('road path violates terrain')
+    def road_allowed_now(self): return self.allowed_road() & (~water(self.grid)|self.cross)
+    def network_fix(self,max_gap=8):
+        max_gap=max(0,min(8,int(max_gap)))
+        g=self.grid; before=g.copy(); allowed=self.road_allowed_now(); sel=roads(g)
+        # Recover from actual road corridors first; preserve disconnected named routes.
+        joined,_=connected_network(sel,self.corridor,allowed,preserve=True)
+        self.paint_road(zip(*np.where(joined&~sel)))
+        # Short abstract links only on legal terrain. Each new link has at most 8
+        # off-source cells and cannot cross water or mountain without mapped support.
+        for _ in range(80):
+            lab,n,sizes=components(roads(g))
+            if n<=1: break
+            root=lab==int(np.argmax(sizes)); others=(lab>0)&~root
+            path=shortest(root,others,self.road_allowed_now(),self.road_preferred|roads(g),max_gap,80)
+            if not path: break
+            self.paint_road(path)
+        self.log.append({'op':'connect_roads','changed':int((g!=before).sum()),'max_off_source':max_gap})
+    def facility_fix(self):
+        for code in (5,6):
+            lab,n,_=components(self.grid==code)
+            for i in range(1,n+1):
+                m=lab==i; touch=near(m)&~m
+                if (touch&roads(self.grid)).any(): continue
+                goal=touch&self.road_allowed_now()
+                path=shortest(roads(self.grid),goal,self.road_allowed_now(),self.road_preferred|roads(self.grid),8,120)
+                if path: self.paint_road(path)
+                self.log.append({'op':'facility_access','code':code,'component':i,'path_tiles':len(path)})
+    def river_fix(self):
+        before=self.grid.copy(); current=water(self.grid)|self.hidden
+        # Connect selected pieces only within mapped river evidence; do not join independent basins.
+        for sid in np.unique(self.source_labels[current]):
+            if not sid: continue
+            allowed=(self.source_labels==sid)&~self.facility&np.isin(self.terrain,[0,2])&(~roads(self.grid)|self.cross)
+            sel=current & (self.source_labels==sid)
+            joined,_=connected_network(sel,self.source_water,allowed|sel,preserve=True)
+            for y,x in zip(*np.where(joined&~current)):
+                if self.grid[y,x]==8 and self.cross[y,x]: self.grid[y,x]=81
+                elif self.grid[y,x] in (0,2): self.grid[y,x]=2
+            current=water(self.grid)|self.hidden
+        self.log.append({'op':'connect_rivers','changed':int((self.grid!=before).sum())})
+    def auto(self):
+        self.river_fix(); self.network_fix(); self.facility_fix()
+        return self
+    def point(self,p):
+        if not isinstance(p,list) or len(p)!=2 or any(type(x)!=int or not 0<=x<500 for x in p): raise ValueError('tile coordinate [x,y] required')
+        return p[1],p[0]
+    def local(self,action):
+        op=action.get('op')
+        if op=='connect_roads': self.network_fix(action.get('max_gap',8)); return
+        if op=='connect_rivers': self.river_fix(); return
+        if op=='facility_access': self.facility_fix(); return
+        if op=='move_airport':
+            from shapely.geometry import Point
+            if not hasattr(self,'frame'): raise ValueError('facility source evidence unavailable')
+            name=action.get('name'); records=self.details.get('airport_details',[])
+            record=next((a for a in records if a.get('name')==name),None)
+            if record is None: raise ValueError('unknown existing airport')
+            old=list(record['rectangle']); ox,oy,w,h=old; y,x=self.point(action.get('top_left'))
+            if min(x,y,500-x-w,500-y-h)<5: raise ValueError('airport edge margin')
+            actual=Point(*record['actual_tile']); target=Point(x+w/2,y+h/2)
+            permitted=name in getattr(self.frame,'airport_relocation_names',set()) and record.get('relocated') is True
+            if not b.allowed_facility_move(self.frame,actual,target,7000 if permitted else 200): raise ValueError('airport relocation exceeds evidence/distance or crosses main river')
+            trial=self.grid.copy(); trial[oy:oy+h,ox:ox+w]=self.terrain[oy:oy+h,ox:ox+w]
+            if not np.all(trial[y:y+h,x:x+w]==0): raise ValueError('airport must occupy free land, not road/water/mountain')
+            trial[y:y+h,x:x+w]=6; self.grid=trial
+            self.airports[self.airports.index(old)]=[x,y,w,h]
+            record.update(b.relocation_record(self.frame,name,'airport',actual,target)); record['rectangle']=[x,y,w,h]; record['relocated']=bool(permitted)
+            self.details['facility_relocations']=[a for a in self.details.get('facility_relocations',[]) if not(a.get('kind')=='airport' and a.get('name')==name)]
+            if permitted: self.details['facility_relocations'].append(copy.deepcopy(record))
+            self.facility=np.isin(trial,[5,51,6]); self.facility_grid=trial.copy()
+            self.log.append({'op':op,'name':name,'from':old,'to':[x,y,w,h]}); return
+        if op=='trim_spur':
+            y,x=self.point(action.get('point')); r=roads(self.grid); path=[]; prev=None
+            if not r[y,x]: raise ValueError('spur endpoint is not road')
+            def neighbors(y,x):
+                return [(v,u) for v,u in ((y-1,x),(y+1,x),(y,x-1),(y,x+1)) if 0<=v<500 and 0<=u<500 and r[v,u]]
+            if len(neighbors(y,x))!=1: raise ValueError('spur must start at a degree-one endpoint')
+            for _ in range(9):
+                if self.grid[y,x]!=8 or min(x,y,499-x,499-y)<2 or near(self.facility)[y,x]: raise ValueError('protected road endpoint')
+                ns=neighbors(y,x)
+                if len(ns)>2: break
+                path.append((y,x)); nxt=[p for p in ns if p!=prev]
+                if len(nxt)!=1: raise ValueError('not a branch attached to a junction')
+                prev=(y,x); y,x=nxt[0]
+            if not 1<=len(path)<=8 or len(neighbors(y,x))<3: raise ValueError('not a short spur')
+            # Only an unsupported raster spur may be removed, not a mapped named segment.
+            if any(self.road_source[v,u] for v,u in path): raise ValueError('mapped source road cannot be trimmed locally')
+            for v,u in path: self.grid[v,u]=self.terrain[v,u]; self.required_road[v,u]=False
+            self.log.append({'op':op,'point':action['point'],'tiles':len(path)}); return
+        if op not in ('draw_road','draw_river'): raise ValueError('unsupported edit')
+        pts=[self.point(p) for p in action.get('points',[])]
+        if not 2<=len(pts)<=32: raise ValueError('2–32 waypoints required')
+        # AI may draw a local line with explicit waypoints; no remote code, no arbitrary terrain overwrite.
+        path=[]
+        for (y,x),(v,u) in zip(pts,pts[1:]):
+            if abs(x-u)+abs(y-v)>32: raise ValueError('waypoint span >32 tiles')
+            while (y,x)!=(v,u):
+                if abs(u-x)>=abs(v-y) and x!=u: x+=1 if u>x else -1
+                elif y!=v: y+=1 if v>y else -1
+                path.append((y,x))
+        path=[pts[0]]+path
+        if len(path)>100: raise ValueError('edit too long')
+        if op=='draw_road':
+            a=self.road_allowed_now(); existing=roads(self.grid)
+            if not all(a[y,x] for y,x in path): raise ValueError('illegal road terrain')
+            if sum(not self.road_preferred[y,x] and not existing[y,x] for y,x in path)>8: raise ValueError('too many invented road cells')
+            if not all(near(existing)[y,x] for y,x in (path[0],path[-1])): raise ValueError('road edit must join existing road ends')
+            self.paint_road(path)
+        else:
+            if not all(self.source_water[y,x] and not self.facility[y,x] and self.grid[y,x] in (0,2,81) for y,x in path): raise ValueError('river edit outside mapped water')
+            if not all(near(water(self.grid)|self.hidden)[y,x] for y,x in (path[0],path[-1])): raise ValueError('river edit must join mapped water ends')
+            if self.source_labels[path[0]]!=self.source_labels[path[-1]]: raise ValueError('different water systems')
+            for y,x in path:
+                if self.grid[y,x]==0: self.grid[y,x]=2
+        self.log.append({'op':op,'points':action['points'],'tiles':len(path)})
+    def metrics(self):
+        g=self.grid; r=roads(g); w=water(g)|self.hidden; rl,rn,rs=components(r); wl,wn,ws=components(w)
+        errors=b.validate(g,self.airports)
+        errors.extend(x for x in self.initial_errors if x not in errors and x not in ('강 연결 오류','원자료 수역과 불일치','원자료 산지와 불일치','산 이외의 지형에 82 생성'))
+        if rn>1: errors.append('도로망 분리: '+str(rn))
+        if (self.required_road&~r).any(): errors.append('선택된 도로 삭제')
+        if (self.required_water&~water(g)).any(): errors.append('선택된 수면 삭제')
+        if ((self.terrain==1)&~np.isin(g,[1,51])).any(): errors.append('바다 지형 훼손')
+        if ((self.terrain==2)&~np.isin(g,[2,81])).any(): errors.append('강 지형 훼손')
+        if ((self.terrain==3)&~np.isin(g,[3,82])).any(): errors.append('산 지형 훼손')
+        if ((g==81)&~(self.cross&((self.terrain==2)|self.river_source))).any(): errors.append('근거 없는 교량')
+        if ((g==82)&(self.terrain!=3)).any(): errors.append('산 외 터널')
+        if (g[self.facility]!=self.facility_grid[self.facility]).any(): errors.append('시설 임의 변경')
+        route_gaps=[]
+        if getattr(self,'route_footprints',{}):
+            d=nd.distance_transform_edt(~r) if r.any() else np.full(g.shape,1000)
+            for ident,(footprint,name) in self.route_footprints.items():
+                absent=footprint&(d>8); total=int(footprint.sum()); lost=int(absent.sum())
+                if lost>=max(8,math.ceil(total*.08)):
+                    yy,xx=np.where(absent)
+                    route_gaps.append({'id':ident,'name':name,'missing_tiles':lost,'source_tiles':total,'bbox':[int(xx.min()),int(yy.min()),int(xx.max()),int(yy.max())]})
+            if route_gaps: errors.append('선택 도로 주요 구간 누락: '+str(len(route_gaps)))
+        river_gaps=[]
+        for sid in np.unique(self.source_labels[w]):
+            if not sid: continue
+            ids=np.unique(wl[w&(self.source_labels==sid)]); ids=ids[ids>0]
+            if len(ids)>1: river_gaps.append({'source_system':int(sid),'parts':int(len(ids))})
+        if river_gaps: errors.append('동일 수계 단절: '+str(len(river_gaps)))
+        access=[]
+        for code in (5,6):
+            labels,n,_=components(g==code)
+            for i in range(1,n+1):
+                if not (near(labels==i)&r).any(): access.append({'code':code,'component':i})
+        if access: errors.append('도로 미연결 시설: '+str(len(access)))
+        def regions(labels,sizes):
+            ret=[]
+            for i in np.argsort(sizes)[::-1][:16]:
+                if i==0 or sizes[i]==0: continue
+                y,x=np.where(labels==i); ret.append({'id':int(i),'tiles':int(sizes[i]),'bbox':[int(x.min()),int(y.min()),int(x.max()),int(y.max())]})
+            return ret
+        return {'errors':errors,'road_components':int(rn),'river_components':int(wn),'river_gaps':river_gaps,'route_gaps':route_gaps,'facility_access_missing':access,'road_fraction':float(r.mean()),'counts':{str(int(k)):int(v) for k,v in zip(*np.unique(g,return_counts=True))},'road_regions':regions(rl,rs),'river_regions':regions(wl,ws),'independent_source_systems':int(len(np.unique(self.source_labels[w]))-int((self.source_labels[w]==0).any()))}
