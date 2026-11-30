@@ -129,7 +129,9 @@ class Editor:
         max_gap=max(0,min(8,int(max_gap)))
         g=self.grid; before=g.copy()
         links=self.link_components(max_gap,target)
-        self.log.append({'op':'connect_roads','changed':int((g!=before).sum()),'max_off_source':max_gap,'links':links,'remaining_components':int(components(roads(g))[1])})
+        remaining=int(components(roads(g))[1])
+        if remaining<=1: self.notes=[n for n in self.notes if '도로망 연결 미완료' not in n]
+        self.log.append({'op':'connect_roads','changed':int((g!=before).sum()),'max_off_source':max_gap,'links':links,'remaining_components':remaining})
     def drop_unlinkable_fragments(self,limit=6):
         """Remove only tiny raster leftovers that no real road can reach and that carry no
         selected route; a mapped named corridor is never deleted this way."""
