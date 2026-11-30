@@ -23,16 +23,7 @@
     }
   },
   "last_run": {
-    "version": "2.1.0",
-    "city": null,
-    "stage": "completed",
-    "round": 0,
-    "max_rounds": 10,
-    "updated": "2026-11-30T06:35:08Z",
-    "completed": [
-      "SEO"
-    ],
-    "url": "https://github.com/leo1109k-7063/newmap/actions/runs/46367153971",
-    "workflow_result": "success"
+    "url": "https://github.com/leo1109k-7063/newmap/actions/runs/46369709122",
+    "workflow_result": "skipped"
   }
 }
