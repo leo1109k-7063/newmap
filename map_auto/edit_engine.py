@@ -3,6 +3,7 @@ import collections, copy, heapq, math
 import numpy as np
 from scipy import ndimage as nd
 import build as b
+import road_policy as rp
 from connectivity import components, orthogonalize, connected_network
 
 ROAD_CODES=[8,81,82]
@@ -216,6 +217,322 @@ class Editor:
         if links or skipped:
             self.log.append({'op':'close_open_ends','links':links,'closed':len(links),'not_closed':skipped,'remaining_open_ends':len(self.open_ends()),'max_span':gap})
         return links
+    def bridge_audit(self):
+        """Every bridge (81) must reach a road on both banks. A run whose road contact all
+        sits on one side is a bridge that stops over the water and is not acceptable.
+        """
+        bm=self.grid==81; lab,n=nd.label(bm,structure=b.CROSS)
+        land_road=np.isin(self.grid,[8,82]); out=[]
+        for i in range(1,n+1):
+            m=lab==i; ys,xs=np.where(m)
+            cx,cy=float(xs.mean()),float(ys.mean())
+            touch=nd.binary_dilation(m,structure=b.CROSS)&land_road
+            ty,tx=np.where(touch); contacts=[(float(y),float(x)) for y,x in zip(ty,tx)]
+            two_bank=False
+            for a in range(len(contacts)):
+                if two_bank: break
+                for z in range(a+1,len(contacts)):
+                    v1=np.array([contacts[a][1]-cx,contacts[a][0]-cy]); v2=np.array([contacts[z][1]-cx,contacts[z][0]-cy])
+                    n1=np.linalg.norm(v1); n2=np.linalg.norm(v2)
+                    if n1 and n2 and float(v1@v2)/(n1*n2)<=-0.2: two_bank=True; break
+            out.append({'id':int(i),'cells':int(m.sum()),'contacts':len(contacts),'two_bank':bool(two_bank),
+                        'bbox':[int(xs.min()),int(ys.min()),int(xs.max()),int(ys.max())]})
+        return out
+    def fix_bridges(self,max_span=30):
+        """Bridge rule: finish the crossing to the opposite bank, or remove the pointless
+        protrusion and restore the river. Never leave a bridge hanging over water.
+        """
+        extended=[]; removed=[]; unresolved=[]
+        self.link_diagonal_touches()
+        for _ in range(4):
+            lab,n=nd.label(self.grid==81,structure=b.CROSS)
+            bad=[a for a in self.bridge_audit() if not a['two_bank']]
+            if not bad: break
+            progress=False
+            for a in bad:
+                m=lab==a['id']
+                if not m.any(): continue
+                land_road=np.isin(self.grid,[8,82])
+                deg=nd.convolve(m.astype(np.uint8),b.CROSS.astype(np.uint8),mode='constant')-m
+                ends=[(int(y),int(x)) for y,x in np.argwhere(m&(deg<=1))]
+                ys,xs=np.where(m); cx,cy=float(xs.mean()),float(ys.mean())
+                done=False
+                for ey,ex in ends:
+                    if any(0<=v<500 and 0<=u<500 and land_road[v,u] for v,u in ((ey-1,ex),(ey+1,ex),(ey,ex-1),(ey,ex+1))): continue
+                    d,_=self._end_tangent(ey,ex,m)
+                    if d is None: continue
+                    path=[]; hit=None
+                    for step in range(1,max_span+1):
+                        y=int(round(ey+d[1]*step)); x=int(round(ex+d[0]*step))
+                        if not (0<=y<self.grid.shape[0] and 0<=x<self.grid.shape[1]): break
+                        t=self.terrain[y,x]
+                        if t in (0,3): hit=(y,x); break
+                        if t!=2: break  # sea or facility: never bridge over it
+                        path.append((y,x))
+                    if hit is None or not path: continue
+                    road=np.isin(self.grid,[8,82])
+                    cand=[(v,u) for v in range(hit[0]-2,hit[0]+3) for u in range(hit[1]-2,hit[1]+3)
+                          if 0<=v<500 and 0<=u<500 and road[v,u] and self.terrain[v,u] in (0,3)]
+                    if not cand: continue
+                    cand.sort(key=lambda q:(abs(q[0]-hit[0])+abs(q[1]-hit[1]),q))
+                    target=cand[0]
+                    allowed=(~self.facility)&(self.terrain==0)
+                    if abs(hit[0]-target[0])+abs(hit[1]-target[1])<=1:
+                        join=[hit]   # the far bank is already the road the bridge heads into
+                    else:
+                        start=np.zeros_like(road); start[hit]=True; goal=np.zeros_like(road); goal[target]=True
+                        # A solid link from the landfall to the road it heads into, on dry land only.
+                        join=shortest(start,goal,allowed,roads(self.grid),max_new=4,limit=5,pad=8)
+                    if not join: continue
+                    for y,x in path:
+                        self.grid[y,x]=81; self.cross[y,x]=True; self.required_road[y,x]=True
+                    for y,x in join:
+                        t=self.terrain[y,x]
+                        if t==0: self.grid[y,x]=8; self.required_road[y,x]=True
+                        elif t==3 and self.mountain[y,x]: self.grid[y,x]=82; self.required_road[y,x]=True
+                    extended.append({'bridge':a['id'],'from':[int(ex),int(ey)],'to':[int(target[1]),int(target[0])],'added':len(path)+len(join)})
+                    done=True; progress=True; break
+                if done: continue
+                # No opposite bank can be reached: this protrusion leads nowhere.
+                before=int(components(roads(self.grid))[1])
+                saved=[(int(y),int(x),int(self.grid[y,x])) for y,x in zip(*np.where(m))]
+                for y,x,_ in saved: self.grid[y,x]=self.terrain[y,x]; self.required_road[y,x]=False
+                if int(components(roads(self.grid))[1])>before:
+                    for y,x,v in saved: self.grid[y,x]=v
+                    unresolved.append({'bridge':a['id'],'bbox':a['bbox'],'cells':a['cells']})
+                else:
+                    removed.append({'bridge':a['id'],'bbox':a['bbox'],'cells':a['cells']}); progress=True
+            if not progress: break
+        if extended or removed or unresolved:
+            self.log.append({'op':'fix_bridges','extended':extended,'removed':removed,'unresolved':unresolved})
+        return {'extended':extended,'removed':removed,'unresolved':unresolved}
+    def short_gap_ends(self,max_gap=6):
+        """Road ends that could be joined to another road over plain dry land within `max_gap`
+        cells. Zero means no road visibly stops just short of the road it heads into."""
+        h,w=self.grid.shape; out=[]
+        allowed=(~self.facility)&(self.terrain==0)
+        for ey,ex in self.open_ends():
+            road=roads(self.grid)
+            geo=self.road_geodesic([(ey,ex)]); _,seen=self._end_tangent(ey,ex,road)
+            dist={(ey,ex):0}; q=collections.deque([(ey,ex)]); hit=None
+            while q and hit is None:
+                cur=q.popleft(); d=dist[cur]
+                if d>=max_gap: continue
+                for dy,dx in ((-1,0),(1,0),(0,-1),(0,1)):
+                    v,u=cur[0]+dy,cur[1]+dx
+                    if not (0<=v<h and 0<=u<w) or (v,u) in dist: continue
+                    if road[v,u]:
+                        if geo[v,u]<0 or geo[v,u]>seen+2: hit=(v,u,d+1); break
+                        continue
+                    if not allowed[v,u]: continue
+                    dist[(v,u)]=d+1; q.append((v,u))
+            if hit: out.append([int(ex),int(ey),int(hit[2])])
+        return out
+    def close_short_gaps(self,max_gap=6,budget=None,direction_cos=-1.0):
+        """A road that stops a very short distance from another road must not look cut off.
+        Where the ground between them is plain dry land, add at most `max_gap` cells along a
+        nearly straight continuation of the stopping road. This is the only case where cells
+        outside the mapped road evidence are painted, and the total stays within `budget`.
+        """
+        gap=max(2,min(8,int(max_gap)))
+        budget=max(24,int(budget)) if budget is not None else max(24,int(roads(self.grid).sum()*.02))
+        h,w=self.grid.shape; links=[]; spent=0
+        allowed=(~self.facility)&(self.terrain==0)
+        for ey,ex in self.open_ends():
+            if spent>=budget: break
+            road=roads(self.grid)
+            if not road[ey,ex]: continue
+            tangent,seen=self._end_tangent(ey,ex,road)
+            if tangent is None: continue
+            geo=self.road_geodesic([(ey,ex)])
+            dist={(ey,ex):0}; parent={(ey,ex):None}; q=collections.deque([(ey,ex)]); found=None
+            while q and found is None:
+                cur=q.popleft(); d=dist[cur]
+                if d>=gap: continue
+                for dy,dx in ((-1,0),(1,0),(0,-1),(0,1)):
+                    v,u=cur[0]+dy,cur[1]+dx
+                    if not (0<=v<h and 0<=u<w) or (v,u) in dist: continue
+                    if road[v,u]:
+                        # Another branch of the network, not this road's own last cells.
+                        if geo[v,u]<0 or geo[v,u]>seen+2:
+                            found=(v,u,cur,d+1); break
+                        continue
+                    if not allowed[v,u]: continue
+                    vx,vy=(u-ex),(v-ey); n=math.hypot(vx,vy)
+                    if n and float(np.dot(np.array([vx,vy])/n,tangent))<direction_cos: continue
+                    dist[(v,u)]=d+1; parent[(v,u)]=cur; q.append((v,u))
+            if not found: continue
+            ty,tx,cur,length=found
+            vx,vy=(tx-ex),(ty-ey); n=math.hypot(vx,vy)
+            if not n or float(np.dot(np.array([vx,vy])/n,tangent))<direction_cos: continue
+            path=[]
+            while cur is not None: path.append(cur); cur=parent[cur]
+            path=path[::-1][1:]
+            if not path or len(path)>gap or spent+len(path)>budget: continue
+            if any(self.grid[y,x]!=0 or self.facility[y,x] for y,x in path): continue
+            changed=self.paint_connect(path)
+            if not changed: continue
+            spent+=int(changed); links.append({'from':[int(ex),int(ey)],'to':[int(tx),int(ty)],'tiles':int(changed)})
+        if links: self.log.append({'op':'close_short_gaps','links':links,'closed':len(links),'tiles':int(spent),'remaining_open_ends':len(self.open_ends())})
+        return links
+    def trim_short_stubs(self,max_length=2,respect_source=True):
+        """Remove a short protrusion that only exists because carriageways were merged.
+        Real mapped road ends stay untouched unless `respect_source` is off (after thinning,
+        where a one- or two-cell tick is a skeleton artifact)."""
+        removed=0
+        for _ in range(2):
+            this=0; road=roads(self.grid)
+            for ey,ex in list(self.open_ends()):
+                if not road[ey,ex] or self.grid[ey,ex]!=8: continue
+                if min(ex,ey,self.grid.shape[1]-1-ex,self.grid.shape[0]-1-ey)<2: continue
+                if (respect_source and self.road_source[ey,ex]) or near(self.facility)[ey,ex]: continue
+                chain=[(ey,ex)]; prev=None; cur=(ey,ex); junction=False
+                for _ in range(max_length):
+                    ns=[(cur[0]+dy,cur[1]+dx) for dy,dx in ((-1,0),(1,0),(0,-1),(0,1))
+                        if 0<=cur[0]+dy<self.grid.shape[0] and 0<=cur[1]+dx<self.grid.shape[1] and road[cur[0]+dy,cur[1]+dx] and (cur[0]+dy,cur[1]+dx)!=prev]
+                    if len(ns)!=1: junction=len(ns)>=2; break
+                    prev,cur=cur,ns[0]; chain.append(cur)
+                if not junction or len(chain)>max_length: continue
+                if any((respect_source and self.road_source[y,x]) or self.grid[y,x] in (81,82) or near(self.facility)[y,x] for y,x in chain): continue
+                for y,x in chain: self.grid[y,x]=self.terrain[y,x]; self.required_road[y,x]=False
+                this+=len(chain)
+            removed+=this
+            if not this: break
+        if removed: self.log.append({'op':'trim_stubs','tiles':int(removed)})
+        return removed
+    def merge_loop_ladders(self,max_area=60,min_aspect=2.0):
+        """A long thin pocket between two parallel lanes joined at both ends is one road:
+        keep one side of the ladder and drop the other. Rounds and blocks stay for
+        simplify_loops()."""
+        done=[]
+        for hole in rp.enclosed_loops(roads(self.grid),max_area):
+            x0,y0,x1,y1=hole['bbox']; wdt=x1-x0+1; hgt=y1-y0+1
+            if max(wdt,hgt)<min_aspect*min(wdt,hgt) or max(wdt,hgt)<4: continue
+            l=max(0,x0-1); r=min(self.grid.shape[1]-1,x1+1); t=max(0,y0-1); z=min(self.grid.shape[0]-1,y1+1)
+            road=roads(self.grid); deg=nd.convolve(road.astype(np.uint8),b.CROSS.astype(np.uint8),mode='constant')-road
+            ring=[(y,x) for y in range(t,z+1) for x in range(l,r+1) if road[y,x]]
+            if wdt<=hgt:
+                sides={'left':[c for c in ring if c[1]==l],'right':[c for c in ring if c[1]==r]}
+            else:
+                sides={'top':[c for c in ring if c[0]==t],'bottom':[c for c in ring if c[0]==z]}
+            a,b2=('left','right') if wdt<=hgt else ('top','bottom')
+            if not sides[a] or not sides[b2]: continue
+            keep=set(sides[max(sides,key=lambda k:len(sides[k]))])
+            erase=[c for c in ring if c not in keep and self.grid[c] in (8,81,82) and deg[c]<=2 and not near(self.facility)[c]]
+            if not erase: continue
+            before=int(components(roads(self.grid))[1]); saved=[(y,x,int(self.grid[y,x])) for y,x in erase]
+            for y,x in erase: self.grid[y,x]=self.terrain[y,x]; self.required_road[y,x]=False
+            if int(components(roads(self.grid))[1])>before:
+                for y,x,v in saved: self.grid[y,x]=v
+                continue
+            done.append({'area':int(hole['area']),'erased':len(erase)})
+        if done: self.log.append({'op':'merge_loop_ladders','loops':len(done),'tiles':int(sum(d['erased'] for d in done))})
+        return done
+    def thin_to_centerline(self):
+        """One road is one line: collapse two- and three-cell thick corridors and paired
+        carriageways into a single 1-cell centre line. Bridge (81) and mountain (82) cells keep
+        their terrain class; facility access and frame exits are kept.
+        """
+        from skimage.morphology import skeletonize
+        r=roads(self.grid)
+        if not r.any(): return 0
+        keep=r&near(self.facility,1)
+        edges=np.zeros_like(r); edges[[0,-1],:]=True; edges[:,[0,-1]]=True
+        S=skeletonize(r)|keep|(r&edges)
+        allowed=(~self.facility)&np.isin(self.terrain,[0,2,3])
+        S=orthogonalize(S&allowed,allowed)|(S&keep)
+        removed=r&~S; added=S&~r
+        if not removed.any() and not added.any(): return 0
+        for y,x in zip(*np.where(removed)):
+            self.grid[y,x]=self.terrain[y,x]; self.required_road[y,x]=False
+        for y,x in zip(*np.where(added)):
+            code=self.connect_code(y,x)
+            if code is None: continue
+            if code==81: self.cross[y,x]=True
+            self.grid[y,x]=code; self.required_road[y,x]=True
+        if removed.any():
+            self.log.append({'op':'thin_to_centerline','removed':int(removed.sum()),'added':int(added.sum())})
+        return int(removed.sum())
+    def merge_parallel_lanes(self,min_run=10,offsets=(2,3)):
+        """Two centre lines one to three cells apart are one road: keep a single line.
+        Bridges, tunnels, facility access and junctions are preserved; a run that would split
+        the network is rolled back."""
+        road=roads(self.grid); shielded=(self.grid==81)|(self.grid==82)|near(self.facility)
+        runs=rp.parallel_runs(road,min_run,offsets,skip=shielded)
+        merges=[]; removed=0; h,w=self.grid.shape
+        for run in sorted(runs,key=lambda z:-z['length']):
+            ax=run['axis']; d=run['offset']; fixed=run['fixed']; y0=run['start']; ln=run['length']
+            def cell(lane,pos):
+                z=fixed if lane==0 else fixed+d
+                return (pos,z) if ax==0 else (z,pos)
+            road=roads(self.grid)
+            live=lambda lane: sum(1 for p in range(y0,y0+ln) if road[cell(lane,p)])
+            if min(live(0),live(1))<min_run: continue
+            imp=[sum(1 for p in range(y0,y0+ln) if shielded[cell(lane,p)]) for lane in (0,1)]
+            tot=[sum(1 for p in range(y0,y0+ln) if road[cell(lane,p)]) for lane in (0,1)]
+            drop=1 if (imp[0],tot[0])>=(imp[1],tot[1]) else 0
+            deg=nd.convolve(road.astype(np.uint8),b.CROSS.astype(np.uint8),mode='constant')-road
+            erase=[cell(drop,p) for p in range(y0,y0+ln)]
+            erase=[c for c in erase if road[c] and self.grid[c]==8 and not shielded[c] and deg[c]<=2]
+            if not erase: continue
+            before=int(components(roads(self.grid))[1])
+            saved=[(y,x,int(self.grid[y,x])) for y,x in erase]
+            for y,x in erase: self.grid[y,x]=self.terrain[y,x]; self.required_road[y,x]=False
+            self.link_diagonal_touches()
+            after=int(components(roads(self.grid))[1])
+            if after>before:
+                for y,x,v in saved: self.grid[y,x]=v
+                continue
+            removed+=len(erase); merges.append({'axis':'v' if ax==0 else 'h','offset':d,'start':[int(fixed),int(y0)],'length':int(ln),'tiles':len(erase)})
+        if merges: self.log.append({'op':'merge_parallel_lanes','runs':len(merges),'tiles':int(removed)})
+        return merges
+    def simplify_loops(self,max_area=40):
+        """A small ramp ring or roundabout must read as one simple junction: keep the road
+        that crosses the ring from side to side and drop the rest of the ring. A ring with no
+        opposite entry is a pointless loop and is dropped entirely. Large blocks are ignored.
+        """
+        done=[]; H,W=self.grid.shape
+        def straight(a,z):
+            if a[0]==z[0]: return [(a[0],x) for x in range(min(a[1],z[1]),max(a[1],z[1])+1)]
+            if a[1]==z[1]: return [(y,a[1]) for y in range(min(a[0],z[0]),max(a[0],z[0])+1)]
+            return [(a[0],x) for x in range(a[1],z[1],1 if z[1]>a[1] else -1)]+[(y,z[1]) for y in range(a[0],z[0],1 if z[0]>a[0] else -1)]
+        for hole in rp.enclosed_loops(roads(self.grid),max_area):
+            x0,y0,x1,y1=hole['bbox']
+            l=max(0,x0-1); r=min(W-1,x1+1); t=max(0,y0-1); z=min(H-1,y1+1)
+            road=roads(self.grid)
+            deg=nd.convolve(road.astype(np.uint8),b.CROSS.astype(np.uint8),mode='constant')-road
+            ring=[(y,x) for y in range(t,z+1) for x in range(l,r+1) if road[y,x]]
+            if not ring: continue
+            outside=set()
+            for y,x in ring:
+                for v,u in ((y-1,x),(y+1,x),(y,x-1),(y,x+1)):
+                    if 0<=v<H and 0<=u<W and road[v,u] and (v,u) not in ring: outside.add((v,u))
+            cx,cy=hole['center']; keep=None
+            for a in sorted(outside):
+                for c2 in sorted(outside):
+                    if a>=c2: continue
+                    v1=np.array([a[1]-cx,a[0]-cy]); v2=np.array([c2[1]-cx,c2[0]-cy])
+                    n1=np.linalg.norm(v1); n2=np.linalg.norm(v2)
+                    if not n1 or not n2 or float(v1@v2)/(n1*n2)>-0.3: continue
+                    line=straight(a,c2)
+                    if any(self.facility[y,u] or self.terrain[y,u]!=0 for y,u in line): continue
+                    if any(road[y,u] and (y,u) not in ring and (y,u) not in outside for y,u in line): continue
+                    keep=set(line); break
+                if keep: break
+            erase=[q for q in ring if (keep is None or q not in keep) and self.grid[q]==8 and deg[q]<=2 and not near(self.facility)[q]]
+            if not erase: continue
+            was_road=roads(self.grid)
+            before=int(components(roads(self.grid))[1]); saved=[(y,x,int(self.grid[y,x]),bool(self.required_road[y,x])) for y,x in erase]
+            for y,x in erase: self.grid[y,x]=self.terrain[y,x]; self.required_road[y,x]=False
+            painted=[(y,x) for y,x in (keep or []) if not was_road[y,x] and self.terrain[y,x]==0 and not self.facility[y,x]]
+            for y,x in painted: self.grid[y,x]=8; self.required_road[y,x]=True
+            if int(components(roads(self.grid))[1])>before:
+                for y,x,v,q in saved: self.grid[y,x]=v; self.required_road[y,x]=q
+                for y,x in painted: self.grid[y,x]=self.terrain[y,x]; self.required_road[y,x]=False
+                continue
+            done.append({'area':int(hole['area']),'erased':len(erase),'crossing':bool(keep)})
+        if done: self.log.append({'op':'simplify_loops','loops':len(done),'tiles':int(sum(d['erased'] for d in done))})
+        return done
     def link_diagonal_touches(self,max_tiles=64):
         """Roads that meet corner-to-corner look joined to a person but a four-neighbour walk
         cannot pass between them; fill the one cell the same road already occupies.
@@ -291,11 +608,25 @@ class Editor:
         if components(roads(self.grid))[1]>1: self.network_fix()
         self.drop_unlinkable_fragments()
         if components(roads(self.grid))[1]>1: self.network_fix()
+        # Two carriageways one to three cells apart are one road: collapse them before
+        # junctions and open ends are judged. Ramp rings become simple junctions.
+        self.link_diagonal_touches(); self.merge_parallel_lanes(); self.thin_to_centerline()
+        self.merge_loop_ladders(); self.simplify_loops()
+        if components(roads(self.grid))[1]>1: self.network_fix()
         # A network can be one component and still show roads that stop just short of the
         # road they run into, or meet it only corner-to-corner. Close those where the real
-        # mapped road already continues, then re-check that nothing was left dangling.
-        self.link_diagonal_touches(); self.close_open_ends()
-        self.close_open_ends(max_span=6)
+        # mapped road already continues, then close very short gaps on plain dry land.
+        self.link_diagonal_touches(); self.close_open_ends(); self.close_open_ends(max_span=6)
+        self.close_short_gaps(); self.trim_short_stubs(3,respect_source=False)
+        # Every bridge must reach the opposite bank; the passes above can expose or cut one.
+        self.fix_bridges()
+        # A joined gap or a finished bridge can enclose a new one-cell pocket, and clearing a
+        # ring can expose a short end: settle both rules before the map is measured.
+        for _ in range(2):
+            self.close_short_gaps(); self.trim_short_stubs(2)
+            self.merge_loop_ladders(); self.simplify_loops(); self.trim_short_stubs(2,respect_source=False)
+        self.fix_bridges(); self.close_short_gaps()
+        if components(roads(self.grid))[1]>1: self.network_fix()
         # The 'not connected' note belongs to the pre-repair draft; a fragment dropped since then
         # must not leave it behind in an approved report.
         if components(roads(self.grid))[1]<=1:
@@ -309,12 +640,16 @@ class Editor:
         before=self.grid.copy()
         self._local(action)
         # A command that changes nothing must not be repeated forever instead of fixing the map.
-        if np.array_equal(self.grid,before) and op in ('connect_roads','connect_component','connect_rivers','facility_access','draw_road','draw_river','trim_spur','close_ends'):
+        if np.array_equal(self.grid,before) and op in ('connect_roads','connect_component','connect_rivers','facility_access','draw_road','draw_river','trim_spur','close_ends','short_gaps','merge_lanes','simplify_loops','fix_bridges'):
             raise ValueError('action produced no tile change')
     def _local(self,action):
         op=action.get('op')
         if op=='connect_roads': self.network_fix(action.get('max_gap',8)); return
         if op=='close_ends': self.link_diagonal_touches(); self.close_open_ends(action.get('max_span',8)); return
+        if op=='short_gaps': self.close_short_gaps(action.get('max_gap',6)); return
+        if op=='merge_lanes': self.merge_parallel_lanes(); return
+        if op=='simplify_loops': self.simplify_loops(); return
+        if op=='fix_bridges': self.fix_bridges(); return
         if op=='connect_component':
             target=None; point=action.get('point'); box=action.get('bbox')
             labs,n,_=components(roads(self.grid))
@@ -428,10 +763,24 @@ class Editor:
             for i in range(1,n+1):
                 if not (near(labels==i)&r).any(): access.append({'code':code,'component':i})
         if access: errors.append('도로 미연결 시설: '+str(len(access)))
+        bridges=self.bridge_audit()
+        half=[a for a in bridges if not a['two_bank']]
+        if half: errors.append('양안 미연결 교량: '+str(len(half)))
+        lane_runs=rp.parallel_runs(r,10,(2,3))
+        duplicate=int(rp.lane_cells_from_runs(lane_runs,r.shape).sum())
+        loops=len(rp.enclosed_loops(r,40))
+        short_gaps=self.short_gap_ends(6)
+        frac=float(r.mean()); lo,hi=rp.density_band()
+        density={'road_fraction':round(frac,5),'target':rp.ROAD_FRACTION_TARGET,'band':[lo,hi],'in_band':bool(lo<=frac<=hi),
+                 'road_tiles':int(r.sum()),'target_tiles':rp.density_target(),'surplus_tiles':int(max(0,r.sum()-hi*r.size))}
+        if frac>hi: errors.append('도로 밀도 고정 상한 초과: %.3f > %.3f'%(frac,hi))
         def regions(labels,sizes):
             ret=[]
             for i in np.argsort(sizes)[::-1][:16]:
                 if i==0 or sizes[i]==0: continue
                 y,x=np.where(labels==i); ret.append({'id':int(i),'tiles':int(sizes[i]),'bbox':[int(x.min()),int(y.min()),int(x.max()),int(y.max())]})
             return ret
-        return {'errors':errors,'road_components':int(rn),'river_components':int(wn),'river_gaps':river_gaps,'route_gaps':route_gaps,'facility_access_missing':access,'road_fraction':float(r.mean()),'open_road_ends':len(self.open_ends()),'counts':{str(int(k)):int(v) for k,v in zip(*np.unique(g,return_counts=True))},'road_regions':regions(rl,rs),'river_regions':regions(wl,ws),'independent_source_systems':int(len(np.unique(self.source_labels[w]))-int((self.source_labels[w]==0).any()))}
+        return {'errors':errors,'road_components':int(rn),'river_components':int(wn),'river_gaps':river_gaps,'route_gaps':route_gaps,'facility_access_missing':access,'road_fraction':float(r.mean()),'open_road_ends':len(self.open_ends()),'counts':{str(int(k)):int(v) for k,v in zip(*np.unique(g,return_counts=True))},'road_regions':regions(rl,rs),'river_regions':regions(wl,ws),'independent_source_systems':int(len(np.unique(self.source_labels[w]))-int((self.source_labels[w]==0).any())),
+                'density':density,'bridges':{'components':len(bridges),'two_bank':len(bridges)-len(half),'half_connected':len(half),'cells':int((g==81).sum()),'unresolved':[a['bbox'] for a in half]},
+                'parallel':{'runs':len(lane_runs),'duplicate_cells':duplicate},'small_loops':loops,
+                'short_gap_ends':short_gaps,'open_ends':len(self.open_ends())}

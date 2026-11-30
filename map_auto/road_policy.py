@@ -7,6 +7,70 @@ from connectivity import components, orthogonalize, connected_network, CROSS
 from shapely.geometry import LineString
 from skimage.morphology import skeletonize
 
+# Fixed road density: every city and every run must land inside the same band, so the
+# number of selected named corridors is a budget, not a model choice.
+ROAD_FRACTION_TARGET=0.040
+ROAD_FRACTION_TOL=0.0025
+
+def density_band(target=None,tol=None):
+    t=ROAD_FRACTION_TARGET if target is None else target
+    z=ROAD_FRACTION_TOL if tol is None else tol
+    return (round(t-z,6),round(t+z,6))
+
+def density_target(shape=(500,500),target=None):
+    t=ROAD_FRACTION_TARGET if target is None else target
+    return int(round(shape[0]*shape[1]*t))
+
+def density_ok(fraction,target=None,tol=None):
+    lo,hi=density_band(target,tol); return lo<=fraction<=hi
+
+def parallel_runs(mask,min_run=10,offsets=(2,3),skip=None):
+    """Pairs of one-cell lanes separated by one or two empty cells over a long stretch.
+    offset 2 is one empty cell between the lanes, offset 3 is two.
+    """
+    m=np.asarray(mask,bool); runs=[]
+    for axis in (0,1):
+        v=m if axis==0 else m.T
+        sk=None if skip is None else (np.asarray(skip,bool) if axis==0 else np.asarray(skip,bool).T)
+        h,w=v.shape
+        for d in offsets:
+            if d>=w: continue
+            both=v[:,:-d]&v[:,d:]   # lane at x and the parallel lane at x+d, same row
+            if sk is not None: both=both&~(sk[:,:-d]|sk[:,d:])
+            for x in range(w-d):
+                col=both[:,x]
+                if not col.any(): continue
+                lab,n=nd.label(col)
+                for i in range(1,n+1):
+                    idx=np.flatnonzero(lab==i)
+                    if len(idx)>=min_run:
+                        runs.append({'axis':axis,'offset':int(d),'fixed':int(x),'start':int(idx[0]),'length':int(len(idx))})
+    return runs
+
+def duplicate_lane_cells(mask,min_run=10,offsets=(2,3),skip=None):
+    """Cells that belong to a duplicated parallel lane pair (both lanes counted)."""
+    m=np.asarray(mask,bool)
+    return lane_cells_from_runs(parallel_runs(m,min_run,offsets,skip),m.shape)
+
+def lane_cells_from_runs(runs,shape):
+    out=np.zeros(shape,bool)
+    for run in runs:
+        for p in range(run['start'],run['start']+run['length']):
+            for lane in (0,1):
+                z=run['fixed']+lane*run['offset']
+                if run['axis']==0: out[p,z]=True
+                else: out[z,p]=True
+    return out
+
+def enclosed_loops(mask,max_area=40):
+    """Land pockets completely ringed by road: interchanges, roundabouts and ramp loops."""
+    m=np.asarray(mask,bool); holes=nd.binary_fill_holes(m)&~m
+    lab,n=nd.label(holes,structure=nd.generate_binary_structure(2,1)); result=[]
+    for i in range(1,n+1):
+        ys,xs=np.where(lab==i); area=int(len(ys))
+        if 0<area<=max_area: result.append({'area':area,'bbox':[int(xs.min()),int(ys.min()),int(xs.max()),int(ys.max())],'center':(float(xs.mean()),float(ys.mean()))})
+    return result
+
 BASE={'motorway','trunk','primary','secondary'}
 LINKS={x+'_link' for x in BASE}
 EXTENSIONS={'tertiary','unclassified','residential'}

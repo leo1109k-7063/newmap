@@ -37,6 +37,18 @@
 
 `edit_engine.py`는 상태를 보존하는 편집 엔진입니다. AI는 JSON만 반환하며 임의 코드 실행 권한이 없습니다. `connect_roads`, `connect_rivers`, `facility_access`는 알고리즘 호출입니다. `draw_road`, `draw_river`는 근거 내 좌표 선 편집, `trim_spur`는 원자료에 없는 8칸 이하 잔가지 제거, `move_airport`는 기존 공항의 규격·근거·거리·강·경계 검사를 통과한 배치 변경입니다. `select`, `drop`, `width`는 도로명/하천 ID 전체를 바꾸므로 원자료로 재구성하고 가능한 기존 직접 편집을 재적용합니다. 항구 위치는 기존 근거 기반 알고리즘에 맡기며, AI 임의 항구 픽셀 편집은 허용하지 않습니다. 지형 무제한 채우기나 실행 코드 수정은 지원하지 않습니다.
 
+## 2.2.0 — 고정 밀도 · 양안 교량 · 한 줄 중심선 · 단순 교차
+
+서울 승인본(2.1.0)에서 확인된 네 가지 규칙 위반을 실행마다 같은 방식으로 막는다. 서울 전용 코드는 없고 모든 도시에 같은 상수와 규칙이 적용된다.
+
+- **고정 밀도**: `road_policy.ROAD_FRACTION_TARGET=0.040`, `ROAD_FRACTION_TOL=0.0025` → 도로(8·81·82)가 500×500의 **3.75~4.25%**(9,375~10,625칸)를 차지한다. AI는 어떤 도로명이 중요한지만 고르고, `ai_agent.lock_road_density()`가 이름 있는 도로 단위로 결정론적으로 줄이거나(`road_priority`: 실제 교량·터널 → 도로 등급 → 길이) 실제 원자료 도로를 더해 밴드에 맞춘다. 상한을 넘은 채로는 `metrics.errors`에 들어가 승인되지 않는다. 실행마다 선택 수가 달라도 최종 밀도는 같다.
+- **교량 양안 연결**: `Editor.bridge_audit()`가 81 구간마다 양쪽 강변 도로 접촉을 검사한다(접촉이 한쪽에만 모이면 미연결). `Editor.fix_bridges()`는 ① 끊긴 끝 방향으로 물을 건너 반대편 육지와 도로까지 81로 마저 잇고, ② 반대편에 도로가 없어 이을 수 없으면 그 돌출 교량을 지워 강으로 되돌린다. `metrics.bridges.half_connected>0`은 **필수 오류**다.
+- **짧은 단절 해소**: `Editor.short_gap_ends(6)`가 "6칸 이내 육지로 이어질 수 있는데 끊긴 끝"을 세고 `close_short_gaps()`가 최대 6칸(전체 예산 2%)만 직선에 가깝게 잇는다. 물·산·시설을 사이에 둔 끝과 맵 경계는 그대로 둔다. 병합으로 생긴 1~3칸 잔가지는 `trim_short_stubs()`가 정리한다.
+- **한 줄 중심선**: `Editor.thin_to_centerline()`이 도로 덩어리와 1~3칸 간격 평행 차로를 1칸 중심선으로 접는다(`skimage.skeletonize`, 교량 81·산길 82는 지형 등급 유지). 포개진 사다리형 고리는 `merge_loop_ladders()`가 한쪽 차로만 남긴다.
+- **나들목 → 단순 교차**: `Editor.simplify_loops()`가 40칸 이하로 둘러싸인 작은 고리를 찾아, 고리를 가로지르는 도로만 남기고 나머지 고리 칸을 지운다(반대편 진입이 없는 고리는 통째로 제거). 큰 블록은 대상이 아니다.
+- 새 편집 명령: `short_gaps`, `merge_lanes`, `simplify_loops`, `fix_bridges`.
+- 검증: `cd map_auto && python -m unittest discover -v` (105개, 1개 건너뜀). 실물 서울 승인 그리드에 보수 단계만 적용한 결과 — 밀도 5.854%→3.771%, 양안 미연결 교량 3→0(23구간), 짧은 단절 6→0, 열린 끝 33→29, 평행 중복 차로 190→0칸, 작은 고리 34→4개, 도로 연결망 1개 유지. 실제 Gemini 재생성 결과는 Actions 실행으로 확인한다.
+
 ## 결과와 실패 처리
 
 - `generated_maps/CODE.html`, `.png`, `.json`: 승인본 또는 최선 검토본. JSON `status` 확인 (`AI_APPROVED`, `REVIEW_REQUIRED`, `REVIEW_PENDING`). 게임에 적용하기 전 승인 여부 확인.
