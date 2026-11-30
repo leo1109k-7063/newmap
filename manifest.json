@@ -16,8 +16,8 @@
         126.9782914
       ],
       "map_sha256": "c11a252d25384b67b74c0638f225ef1906fcd6e69707768eb1d0096fc273804d",
-      "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46387986840",
-      "updated": "2026-11-30T09:13:48Z",
+      "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46389749230",
+      "updated": "2026-11-30T09:25:28Z",
       "approved_available": true,
       "reference": true
     }
@@ -28,11 +28,11 @@
     "stage": "completed",
     "round": 0,
     "max_rounds": 10,
-    "updated": "2026-11-30T09:13:42Z",
+    "updated": "2026-11-30T09:25:21Z",
     "completed": [
       "SEO"
     ],
-    "url": "https://github.com/leo1109k-7063/newmap/actions/runs/46387986840",
+    "url": "https://github.com/leo1109k-7063/newmap/actions/runs/46389749230",
     "workflow_result": "success"
   }
 }
