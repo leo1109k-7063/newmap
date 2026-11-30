@@ -37,6 +37,12 @@ ACTIVE_MODEL=None
 MODEL_TRACE=[]
 
 
+def ai_cache_enabled():
+    """A fresh-cache run (workflow input use_cache=false) still fills the shared cache but never
+    answers from it, so every AI stage is a real model call instead of a replayed answer."""
+    return os.getenv('NEWMAP_NO_AI_CACHE','').strip().lower() not in ('1','true','yes','on')
+
+
 def configured_models():
     fallback=os.getenv('GEMINI_FALLBACK_MODELS','gemini-3.5-flash-lite')
     candidates=[MODEL]+[m.strip() for m in fallback.split(',') if m.strip()]
@@ -72,10 +78,14 @@ def call(prompt,images=(),stage="inference",max_tokens=8192):
         return result
     # Check every configured model's existing cache before making network requests, in the
     # configured order, so a transient failure earlier in the run cannot silently replace the
-    # primary model's earlier answer with another model's copy.
-    for model in configured_models():
-        cached=b._read_cache(cache_path(model))
-        if isinstance(cached,dict): return success(model,cached,True)
+    # primary model's earlier answer with another model's copy. A fresh-cache run skips this
+    # lookup entirely and writes its new answers into the same cache for later reuse.
+    if ai_cache_enabled():
+        for model in configured_models():
+            cached=b._read_cache(cache_path(model))
+            if isinstance(cached,dict): return success(model,cached,True)
+    else:
+        print(f'GEMINI {stage} cache bypassed for a fresh-cache run',flush=True)
     for model in models:
         last='unknown error'; i=0; waits=0
         print(f'GEMINI {stage} {model} request_bytes={len(payload)} timeout={timeout}s',flush=True)

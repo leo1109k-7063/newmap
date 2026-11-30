@@ -20,8 +20,19 @@ def write(path,obj):
     path.parent.mkdir(parents=True,exist_ok=True)
     tmp=path.with_suffix(path.suffix+'.tmp'); tmp.write_text(json.dumps(obj,ensure_ascii=False,indent=2),encoding='utf-8'); tmp.replace(path)
 
+def cache_mode(no_ai_cache=False):
+    """Apply the workflow's use_cache choice before any AI call: reuse answers from the cache,
+    or run with a fresh AI cache where every stage is a real model call (new answers are still
+    written back to the cache, and the OSM/terrain cache is untouched)."""
+    if no_ai_cache: os.environ['NEWMAP_NO_AI_CACHE']='1'
+    else: os.environ.pop('NEWMAP_NO_AI_CACHE',None)
+    return 'fresh' if not ai.ai_cache_enabled() else 'reuse'
+
+def ai_mode():
+    return 'fresh' if not ai.ai_cache_enabled() else 'reuse'
+
 def progress(out,code,stage,round=0,**kwargs):
-    obj={'version':VERSION,'city':code,'stage':stage,'round':round,'max_rounds':10,'updated':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),**kwargs}
+    obj={'version':VERSION,'city':code,'stage':stage,'round':round,'max_rounds':10,'ai_cache':ai_mode(),'updated':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),**kwargs}
     write(out/'run-status.json',obj); print('MAPAUTO',json.dumps(obj,ensure_ascii=False),flush=True)
 
 def digest(g): return hashlib.sha256(g.tobytes()).hexdigest()
@@ -153,7 +164,7 @@ def run_city(city,out,rounds=10):
     # Deterministic repair runs before any AI review, so a review costs quota only when the
     # hard rules are already satisfied or a genuinely new correction is needed.
     def report(e,p,m,status,i,review=None,reason=None):
-        return {'version':VERSION,'city':city,'status':status,'round':i,'max_rounds':rounds,'center':[frame.lat,frame.lon],'center_policy':{k:center[k] for k in ('original_center','final_center','shift_km','omitted','main_river_guards')},'km':25,'tile_m':50,'tile_px':32,'model_trace':list(ai.MODEL_TRACE),'metrics':{**m,**e.details,'airports':e.airports,'notes':e.notes},'review':review,'stop_reason':reason,'plan':p,'edit_log':e.log,'map_sha256':digest(e.grid),'hidden_river_tiles':np.flatnonzero(e.hidden.ravel()).tolist(),'tunnel_underlying':{str(int(i)):3 for i in np.flatnonzero(e.grid.ravel()==82)},'sources':['OpenStreetMap contributors','AWS Terrain Tiles','Wikipedia contributors (research.json)']}
+        return {'version':VERSION,'city':city,'status':status,'round':i,'max_rounds':rounds,'ai_cache':ai_mode(),'center':[frame.lat,frame.lon],'center_policy':{k:center[k] for k in ('original_center','final_center','shift_km','omitted','main_river_guards')},'km':25,'tile_m':50,'tile_px':32,'model_trace':list(ai.MODEL_TRACE),'metrics':{**m,**e.details,'airports':e.airports,'notes':e.notes},'review':review,'stop_reason':reason,'plan':p,'edit_log':e.log,'map_sha256':digest(e.grid),'hidden_river_tiles':np.flatnonzero(e.hidden.ravel()).tolist(),'tunnel_underlying':{str(int(i)):3 for i in np.flatnonzero(e.grid.ravel()==82)},'sources':['OpenStreetMap contributors','AWS Terrain Tiles','Wikipedia contributors (research.json)']}
     def save(e,p,m,status,i,review=None,reason=None):
         r=report(e,p,m,status,i,review,reason); b.save(out,city,e.grid,r); write(folder/'history.json',history); return r
     def do_review(e,p,m,i,stage,extra=''):
@@ -233,10 +244,16 @@ def run_city(city,out,rounds=10):
         be,bp,bm,bi,br=best; save(be,bp,bm,'REVIEW_PENDING',bi,br)
     be,bp,bm,bi,br=best; save(be,bp,bm,'REVIEW_REQUIRED',bi,br,reason); progress(out,code,'review_required',bi,reason=reason,errors=bm['errors']); return False
 
+def parser():
+    p=argparse.ArgumentParser()
+    p.add_argument('--codes',nargs='*',default=[]); p.add_argument('--limit',type=int,default=1); p.add_argument('--rounds',type=int,default=10); p.add_argument('--km',type=float,default=25); p.add_argument('--cities',type=Path,default=b.ROOT/'ctlist.html'); p.add_argument('--out',type=Path,default=b.ROOT/'generated_maps')
+    p.add_argument('--no-ai-cache',dest='no_ai_cache',action='store_true',help='fresh AI cache: do not answer from cached Gemini responses (workflow use_cache=false)')
+    return p
+
 def main():
-    p=argparse.ArgumentParser(); p.add_argument('--codes',nargs='*',default=[]); p.add_argument('--limit',type=int,default=1); p.add_argument('--rounds',type=int,default=10); p.add_argument('--km',type=float,default=25); p.add_argument('--cities',type=Path,default=b.ROOT/'ctlist.html'); p.add_argument('--out',type=Path,default=b.ROOT/'generated_maps'); a=p.parse_args()
+    parser_=parser(); a=parser_.parse_args(); cache_mode(a.no_ai_cache)
     a.out.mkdir(parents=True,exist_ok=True)
-    if not 1<=a.limit<=100 or not 0<=a.rounds<=10 or a.km!=25: p.error('limit 1–100, rounds 0–10, km fixed 25')
+    if not 1<=a.limit<=100 or not 0<=a.rounds<=10 or a.km!=25: parser_.error('limit 1–100, rounds 0–10, km fixed 25')
     if not os.getenv('GEMINI_API_KEY'): progress(a.out,None,'error',reason='GEMINI_API_KEY missing'); return 1
     try:
         cities=b.load_cities(a.cities); lookup={str(c['code']):c for c in cities}; codes=list(dict.fromkeys(a.codes or lookup)); chosen=[lookup[c] for c in codes[:a.limit]]
