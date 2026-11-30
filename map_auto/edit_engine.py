@@ -191,7 +191,7 @@ class Editor:
                     if road[v,u]:
                         # A junction must lead to a part of the network this end cannot
                         # already reach shortly: not its own last few cells, not a hairpin.
-                        far=geo[v,u]<0 or geo[v,u]>d+seen+4
+                        far=geo[v,u]<0 or geo[v,u]>seen+4
                         if far and (best is None or d+1<best[0]):
                             best=(d+1,(v,u),cur)
                         continue
@@ -296,6 +296,10 @@ class Editor:
         # mapped road already continues, then re-check that nothing was left dangling.
         self.link_diagonal_touches(); self.close_open_ends()
         self.close_open_ends(max_span=6)
+        # The 'not connected' note belongs to the pre-repair draft; a fragment dropped since then
+        # must not leave it behind in an approved report.
+        if components(roads(self.grid))[1]<=1:
+            self.notes=[n for n in self.notes if '도로망 연결 미완료' not in n]
         return self
     def point(self,p):
         if not isinstance(p,list) or len(p)!=2 or any(type(x)!=int or not 0<=x<500 for x in p): raise ValueError('tile coordinate [x,y] required')
