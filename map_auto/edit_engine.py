@@ -87,18 +87,22 @@ class Editor:
         """Legal cells for a real-road connector: land, mapped road over mountain, real crossings."""
         mountain_road=(self.terrain==3)&(self.connect|self.corridor|self.mountain|roads(self.grid))
         return ~self.facility & ((self.terrain==0)|mountain_road|self.cross|self.connect_cross)
+    def connect_code(self,y,x):
+        """Road code a connector cell takes, or None when the terrain forbids it."""
+        if self.facility[y,x]: return None
+        t=self.terrain[y,x]
+        if t==3: return 82
+        if t==2 or self.grid[y,x] in (2,81):
+            return 81 if (self.connect_cross[y,x] or self.cross[y,x]) else None
+        if t==0: return 8
+        return None
     def paint_connect(self,path):
         """Paint a path that follows mapped road evidence; classification stays evidence-based."""
         changed=0
         for y,x in path:
-            if self.facility[y,x]: continue
-            t=self.terrain[y,x]
-            if t==3: code=82
-            elif t==2 or self.grid[y,x] in (2,81):
-                if not (self.connect_cross[y,x] or self.cross[y,x]): continue
-                self.cross[y,x]=True; code=81
-            elif t==0: code=8
-            else: continue
+            code=self.connect_code(y,x)
+            if code is None: continue
+            if code==81: self.cross[y,x]=True
             if self.grid[y,x]!=code: self.grid[y,x]=code; changed+=1
         return changed
     def link_components(self,max_gap=8,target=None):
@@ -125,6 +129,117 @@ class Editor:
             if int(roads(g).sum())<=before: break
             links.append({'kind':'link','tiles':len(path)})
         return links
+    def road_geodesic(self,sources):
+        """4-neighbour walking distance inside the current road network (-1 = other part)."""
+        r=roads(self.grid); h,w=r.shape; d=np.full((h,w),-1,np.int32)
+        q=collections.deque()
+        for y,x in sources:
+            if r[y,x] and d[y,x]<0: d[y,x]=0; q.append((y,x))
+        while q:
+            y,x=q.popleft()
+            for dy,dx in ((-1,0),(1,0),(0,-1),(0,1)):
+                v,u=y+dy,x+dx
+                if 0<=v<h and 0<=u<w and r[v,u] and d[v,u]<0:
+                    d[v,u]=d[y,x]+1; q.append((v,u))
+        return d
+    def open_ends(self):
+        """Degree-one road cells that are not frame exits: a road that simply stops."""
+        r=roads(self.grid); h,w=r.shape
+        if not r.any(): return []
+        deg=nd.convolve(r.astype(np.uint8),b.CROSS.astype(np.uint8),mode='constant')-r
+        return [(int(y),int(x)) for y,x in zip(*np.where(r&(deg==1))) if 0<y<h-1 and 0<x<w-1]
+    def _end_tangent(self,y,x,road,steps=5):
+        """Direction the road was heading when it stopped."""
+        h,w=road.shape; prev=None; cur=(y,x); chain=[cur]
+        while len(chain)<=steps:
+            ns=[(cur[0]+dy,cur[1]+dx) for dy,dx in ((-1,0),(1,0),(0,-1),(0,1))
+                if 0<=cur[0]+dy<h and 0<=cur[1]+dx<w and road[cur[0]+dy,cur[1]+dx] and (cur[0]+dy,cur[1]+dx)!=prev]
+            if len(ns)!=1: break
+            prev,cur=cur,ns[0]; chain.append(cur)
+        ref=chain[min(len(chain)-1,steps)]
+        v=np.array([x-ref[1],y-ref[0]],float); n=np.linalg.norm(v)
+        return (v/n if n else None),max(1,len(chain)-1)
+    def close_open_ends(self,max_span=16,max_links=None,direction_cos=0.0,straight_cos=0.3,straight_after=6):
+        """Join a road that stops short of the road it heads into, using only real mapped road
+        evidence (any drivable class, including unnamed ramps and named minor streets).
+        Frame exits stay open and no new geometry is invented: the connector must already exist
+        in the source roads, so only an unselected piece of the real network is added. Longer
+        connectors are allowed only when they run roughly straight on from the stopped road.
+        """
+        h,w=self.grid.shape; gap=max(1,min(16,int(max_span)))
+        budget=max(48,int(max_links)) if max_links is not None else max(48,int(roads(self.grid).sum()*.02))
+        corridor=(self.connect|self.corridor)&self.allowed_connect()
+        links=[]; skipped=[]
+        for ey,ex in self.open_ends():
+            if len(links)>=72: skipped.append([ex,ey]); continue
+            road=roads(self.grid)
+            if not road[ey,ex]: continue
+            # An earlier connector may already have joined this end; only a real end is extended.
+            if int(road[ey-1,ex])+int(road[ey+1,ex])+int(road[ey,ex-1])+int(road[ey,ex+1])!=1: continue
+            if self.facility[max(0,ey-1):ey+2,max(0,ex-1):ex+2].any(): continue
+            tangent,seen=self._end_tangent(ey,ex,road)
+            if tangent is None: continue
+            geo=self.road_geodesic([(ey,ex)])
+            # Bounded search along mapped road evidence, forward first.
+            start=(ey,ex); dist={start:0}; parent={start:None}; q=collections.deque([start]); best=None
+            while q:
+                cur=q.popleft(); d=dist[cur]
+                if d>=gap: continue
+                for dy,dx in ((-1,0),(1,0),(0,-1),(0,1)):
+                    v,u=cur[0]+dy,cur[1]+dx
+                    if not (0<=v<h and 0<=u<w) or (v,u) in dist: continue
+                    if road[v,u]:
+                        # A junction must lead to a part of the network this end cannot
+                        # already reach shortly: not its own last few cells, not a hairpin.
+                        far=geo[v,u]<0 or geo[v,u]>d+seen+4
+                        if far and (best is None or d+1<best[0]):
+                            best=(d+1,(v,u),cur)
+                        continue
+                    if not corridor[v,u]: continue
+                    if d==0 and float(np.dot((np.array([u-ex,v-ey],float))/np.hypot(u-ex,v-ey),tangent))<direction_cos: continue
+                    dist[(v,u)]=d+1; parent[(v,u)]=cur; q.append((v,u))
+                if best is not None and best[0]==d+1: break
+            if best is None: continue
+            length,target,cur=best; path=[]
+            while cur is not None: path.append(cur); cur=parent[cur]
+            path=path[::-1][1:]  # drop the endpoint itself
+            if not path or len(path)>gap: continue
+            if len(path)>straight_after:
+                # A long connector must be the road's own continuation, not a detour.
+                v=np.array([target[1]-ex,target[0]-ey],float); n=np.linalg.norm(v)
+                if not n or float(v@tangent)/n<straight_cos: continue
+            if sum(x['tiles'] for x in links)+len(path)>budget: skipped.append([ex,ey]); continue
+            if any(self.connect_code(y,x) is None for y,x in path): continue
+            changed=self.paint_connect(path)
+            if not changed: continue
+            links.append({'from':[ex,ey],'to':[int(target[1]),int(target[0])],'tiles':int(changed),'span':len(path)})
+        if links or skipped:
+            self.log.append({'op':'close_open_ends','links':links,'closed':len(links),'not_closed':skipped,'remaining_open_ends':len(self.open_ends()),'max_span':gap})
+        return links
+    def link_diagonal_touches(self,max_tiles=64):
+        """Roads that meet corner-to-corner look joined to a person but a four-neighbour walk
+        cannot pass between them; fill the one cell the same road already occupies.
+        A mountain road (82) keeps its terrain class; rivers are never bridged implicitly."""
+        added=0; h,w=self.grid.shape
+        for _ in range(2):
+            road=roads(self.grid); added_here=0
+            pairs=[]
+            for y,x in zip(*np.where(road[:-1,:-1]&road[1:,1:]&~road[:-1,1:]&~road[1:,:-1])):
+                pairs.append(((y,x),(y+1,x+1),((y,x+1),(y+1,x))))
+            for y,x in zip(*np.where(road[:-1,1:]&road[1:,:-1]&~road[:-1,:-1]&~road[1:,1:])):
+                pairs.append(((y,x+1),(y+1,x),((y,x),(y+1,x+1))))
+            for (ay,ax),(by,bx),gaps in pairs:
+                if added>=max_tiles: break
+                codes={int(self.grid[ay,ax]),int(self.grid[by,bx])}
+                for v,u in gaps:
+                    if road[v,u] or self.facility[v,u]: continue
+                    if self.terrain[v,u]==0: code=8
+                    elif self.terrain[v,u]==3 and 82 in codes: code=82
+                    else: continue
+                    self.grid[v,u]=code; added+=1; added_here+=1; break
+            if not added_here: break
+        if added: self.log.append({'op':'join_diagonal_touches','tiles':int(added)})
+        return added
     def network_fix(self,max_gap=8,target=None):
         max_gap=max(0,min(8,int(max_gap)))
         g=self.grid; before=g.copy()
@@ -176,6 +291,11 @@ class Editor:
         if components(roads(self.grid))[1]>1: self.network_fix()
         self.drop_unlinkable_fragments()
         if components(roads(self.grid))[1]>1: self.network_fix()
+        # A network can be one component and still show roads that stop just short of the
+        # road they run into, or meet it only corner-to-corner. Close those where the real
+        # mapped road already continues, then re-check that nothing was left dangling.
+        self.link_diagonal_touches(); self.close_open_ends()
+        self.close_open_ends(max_span=6)
         return self
     def point(self,p):
         if not isinstance(p,list) or len(p)!=2 or any(type(x)!=int or not 0<=x<500 for x in p): raise ValueError('tile coordinate [x,y] required')
@@ -185,11 +305,12 @@ class Editor:
         before=self.grid.copy()
         self._local(action)
         # A command that changes nothing must not be repeated forever instead of fixing the map.
-        if np.array_equal(self.grid,before) and op in ('connect_roads','connect_component','connect_rivers','facility_access','draw_road','draw_river','trim_spur'):
+        if np.array_equal(self.grid,before) and op in ('connect_roads','connect_component','connect_rivers','facility_access','draw_road','draw_river','trim_spur','close_ends'):
             raise ValueError('action produced no tile change')
     def _local(self,action):
         op=action.get('op')
         if op=='connect_roads': self.network_fix(action.get('max_gap',8)); return
+        if op=='close_ends': self.link_diagonal_touches(); self.close_open_ends(action.get('max_span',8)); return
         if op=='connect_component':
             target=None; point=action.get('point'); box=action.get('bbox')
             labs,n,_=components(roads(self.grid))
@@ -309,4 +430,4 @@ class Editor:
                 if i==0 or sizes[i]==0: continue
                 y,x=np.where(labels==i); ret.append({'id':int(i),'tiles':int(sizes[i]),'bbox':[int(x.min()),int(y.min()),int(x.max()),int(y.max())]})
             return ret
-        return {'errors':errors,'road_components':int(rn),'river_components':int(wn),'river_gaps':river_gaps,'route_gaps':route_gaps,'facility_access_missing':access,'road_fraction':float(r.mean()),'counts':{str(int(k)):int(v) for k,v in zip(*np.unique(g,return_counts=True))},'road_regions':regions(rl,rs),'river_regions':regions(wl,ws),'independent_source_systems':int(len(np.unique(self.source_labels[w]))-int((self.source_labels[w]==0).any()))}
+        return {'errors':errors,'road_components':int(rn),'river_components':int(wn),'river_gaps':river_gaps,'route_gaps':route_gaps,'facility_access_missing':access,'road_fraction':float(r.mean()),'open_road_ends':len(self.open_ends()),'counts':{str(int(k)):int(v) for k,v in zip(*np.unique(g,return_counts=True))},'road_regions':regions(rl,rs),'river_regions':regions(wl,ws),'independent_source_systems':int(len(np.unique(self.source_labels[w]))-int((self.source_labels[w]==0).any()))}
