@@ -37,11 +37,15 @@ ACTIVE_MODEL=None
 MODEL_TRACE=[]
 
 
-def model_order():
+def configured_models():
     fallback=os.getenv('GEMINI_FALLBACK_MODELS','gemini-3.5-flash-lite')
     candidates=[MODEL]+[m.strip() for m in fallback.split(',') if m.strip()]
     if any(not re.fullmatch(r'[A-Za-z0-9._-]+',m) for m in candidates):
         raise ValueError('Invalid Gemini model ID')
+    return list(dict.fromkeys(candidates))
+
+def model_order():
+    candidates=configured_models()
     return list(dict.fromkeys(([ACTIVE_MODEL] if ACTIVE_MODEL in candidates else [])+candidates))
 
 
@@ -66,8 +70,10 @@ def call(prompt,images=(),stage="inference",max_tokens=8192):
         MODEL_TRACE.append({'stage':stage,'model':model,'cached':cached})
         print('GEMINI SUCCESS',stage,model,'CACHE' if cached else 'API',flush=True)
         return result
-    # Check every configured model's existing cache before making network requests.
-    for model in models:
+    # Check every configured model's existing cache before making network requests, in the
+    # configured order, so a transient failure earlier in the run cannot silently replace the
+    # primary model's earlier answer with another model's copy.
+    for model in configured_models():
         cached=b._read_cache(cache_path(model))
         if isinstance(cached,dict): return success(model,cached,True)
     for model in models:
