@@ -324,18 +324,50 @@ def road_mask(objects,frame):
     return result
 
 ROAD_CONNECT_CLASSES={'motorway','trunk','primary','secondary','motorway_link','trunk_link','primary_link','secondary_link'}
-def source_corridors(objects):
-    road=np.zeros((N,N),bool); water=np.zeros_like(road)
+# Any drivable mapped road is evidence for a real connection route, not only the
+# principal classes. Rendering still uses the AI-selected named corridors.
+ROAD_LINK_CLASSES=ROAD_CONNECT_CLASSES|{'tertiary','unclassified','residential','tertiary_link','unclassified_link','residential_link','living_street'}
+
+def _draw_lines(objects,keep):
+    """One shared bitmap for a class test, so large road sets stay cheap."""
+    im=Image.new('1',(N,N)); d=ImageDraw.Draw(im)
     for t,g,_ in objects:
-        if underground(t): continue
-        if g.geom_type in ('LineString','MultiLineString'):
-            if t.get('highway') in ROAD_CONNECT_CLASSES: road|=line_mask(g)
-            if t.get('waterway') in ('river','stream','canal'): water|=line_mask(g)
+        if not keep(t): continue
+        if g.geom_type not in ('LineString','MultiLineString'): continue
+        for line in (g.geoms if hasattr(g,'geoms') else [g]):
+            pts=[(math.floor(x),math.floor(y)) for x,y in line.coords]
+            if len(pts)>=2: d.line(pts,fill=1,width=1)
+    return np.asarray(im,bool)
+
+def source_corridors(objects):
+    road=_draw_lines(objects,lambda t:(not underground(t)) and t.get('highway') in ROAD_CONNECT_CLASSES)
+    link=_draw_lines(objects,lambda t:(not underground(t)) and t.get('highway') in ROAD_LINK_CLASSES)
+    water=_draw_lines(objects,lambda t:(not underground(t)) and t.get('waterway') in ('river','stream','canal'))
+    for t,g,_ in objects:
         # A real bank polygon is not itself a new visible river. It is a valid connection corridor.
+        if underground(t): continue
         if t.get('water') in ('river','canal') or t.get('waterway')=='riverbank':
             a=asarea(g)
             if a.geom_type in ('Polygon','MultiPolygon'): water|=mask(a)
-    return road,water
+    return road,water,link
+
+def crossing_cells(wet,land_corridor):
+    """Real road cells lying on water that actually cross it: land on both opposite sides.
+    A road running along a bank touches land on one side only and is not a bridge.
+    """
+    out=np.zeros_like(wet); lab,n,_=components(wet)
+    for i in range(1,n+1):
+        m=lab==i; ys,xs=np.where(m)
+        if len(ys)==0 or len(ys)>64: continue
+        y0,y1,x0,x1=ys.min(),ys.max(),xs.min(),xs.max()
+        touch=nd.binary_dilation(m,structure=CROSS)&land_corridor
+        ty,tx=np.where(touch)
+        if not len(ty): continue
+        vertical=(y1-y0)>=(x1-x0)
+        if vertical: ok=(ty<y0).any() and (ty>y1).any()
+        else: ok=(tx<x0).any() and (tx>x1).any()
+        if ok: out|=m
+    return out
 
 def port(grid,center,piergeom,notes):
     # Candidate shore within 25 cells of mapped port/pier. All edits rollback if no valid terminal/connection.
@@ -417,7 +449,7 @@ def build(frame,elements,elev):
                 g=geom(e,frame)
                 if g is not None and not g.is_empty and g.intersects(frame.domain): source_objects.append((e.get('tags',{}),g,e.get('id')))
             except Exception as ex: notes.append(f'연결 원자료 객체 {e.get("id")} 처리 실패: {ex}')
-    road_corridor,river_corridor=source_corridors(source_objects)
+    road_corridor,river_corridor,link_corridor=source_corridors(source_objects)
     water=water_masks(objects,frame,grid==SEA)
     selected_water=water.copy()
     # Hidden mapped reaches connect their visible named river logically, not visually.
@@ -442,6 +474,11 @@ def build(frame,elements,elev):
         mountain=((relief>100)&(slope>.12))|((relief>180)&(elev>150)); mountain=nd.binary_opening(nd.binary_closing(mountain,iterations=2),iterations=1)
         grid[mountain & (grid==LAND)]=MOUNTAIN
     original_terrain=grid.copy()
+    # Connection evidence: every mapped drivable road, repaired for quantization only.
+    walkable=np.isin(grid,[LAND,MOUNTAIN,RIVER])
+    link_corridor=orthogonalize(link_corridor&walkable,walkable)
+    frame.road_connect_corridor=link_corridor
+    frame.road_connect_crossings=crossing_cells(link_corridor&(grid==RIVER),link_corridor&(grid==LAND))
     airports=[]; frame.airport_details=[]; frame.facility_relocations=[]; frame.facility_unresolved=[]
     for c,r,horizontal,name in airport_anchors(frame,objects,notes):
         if r is not None:
@@ -496,8 +533,22 @@ def build(frame,elements,elev):
     grid[crossings]=ROAD_RIVER
     tunnels=frame.road_tunnels
     grid[tunnels]=ROAD_TUNNEL
+    # Road pixels on river terrain that rasterization added (not a detected crossing) are
+    # artifacts. One that continues a road run is a bridge cell of that real crossing;
+    # an isolated one is removed so no 1-tile road island floats in the water.
+    roadmask=np.isin(grid,[ROAD,ROAD_TUNNEL])
+    artifact=roadmask&(original_terrain==RIVER)&~crossings
+    if artifact.any():
+        neighbours=nd.convolve(roadmask.astype(np.uint8),CROSS.astype(np.uint8),mode='constant')-roadmask
+        promote=artifact&(grid==ROAD)&(neighbours>=2)
+        if promote.any():
+            grid[promote]=ROAD_RIVER; crossings=crossings|promote
+            frame.road_allowed_crossings=getattr(frame,'road_allowed_crossings',np.zeros_like(promote))|promote
+        drop=artifact&~promote
+        if drop.any(): grid[drop]=RIVER
     frame.tunnel_underlying={str(int(i)):int(original_terrain.ravel()[i]) for i in np.flatnonzero(tunnels.ravel())}
-    frame.network_stats={'roads':road_stats,'rivers':river_stats,'road_over_river_tiles':int(crossings.sum()),'road_tunnel_tiles':int(tunnels.sum()),'logical_river_components':int(components(np.isin(grid,[RIVER,ROAD_RIVER])|hidden|(tunnels&water))[1]),'visible_road_components':int(components(np.isin(grid,[ROAD,ROAD_RIVER,ROAD_TUNNEL]))[1]),'hidden_river_tiles':int(hidden.sum())}
+    road_stats['after_components']=int(components(np.isin(grid,[ROAD,ROAD_RIVER,ROAD_TUNNEL]))[1])
+    frame.network_stats={'roads':road_stats,'rivers':river_stats,'road_over_river_tiles':int(crossings.sum()),'road_tunnel_tiles':int(tunnels.sum()),'logical_river_components':int(components(np.isin(grid,[RIVER,ROAD_RIVER])|hidden|(tunnels&water))[1]),'visible_road_components':road_stats['after_components'],'hidden_river_tiles':int(hidden.sum())}
     frame.river_crossings=crossings
     errors=validate(grid,airports)
     if frame.network_stats['visible_road_components']>1: notes.append('도로망 연결 미완료: 선택한 도로 보존, AI 재검토 필요')

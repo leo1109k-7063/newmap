@@ -10,8 +10,8 @@ import prepare_v2 as prep
 from prepare_v2 import prepare_city
 from edit_engine import Editor, roads, water
 
-VERSION='2.0.0'
-RULES=ai.RULES.replace('all retained rivers must be logically connected (including river cells under roads)','retained rivers must be connected within each actual water system; independently mapped systems may remain separate').replace('not invented straight links','short land-only abstract links up to 8 off-source cells are allowed where necessary')+' Airport footprint must stay >=5 tiles from every edge; all airports and ports must touch the road network. Map size fixed 25km. No forced river links between independent systems.'
+VERSION='2.1.0'
+RULES=ai.RULES.replace('all retained rivers must be logically connected (including river cells under roads)','retained rivers must be connected within each actual water system; independently mapped systems may remain separate').replace('not invented straight links','short land-only abstract links up to 8 off-source cells are allowed where necessary')+' Airport footprint must stay >=5 tiles from every edge; all airports and ports must touch the road network. Map size fixed 25km. No forced river links between independent systems. Every road tile (8/81/82) must form ONE four-neighbor network. connect_roads and connect_component link separate road parts along real mapped roads of any drivable class (long real-road connections are allowed, at most 8 invented off-source cells); they never invent a long straight road. Never repeat a command that changed no tile and never re-review an identical map: analyze why it failed and use a different tool or a different named road.'
 
 ai.RULES=RULES
 prep.RULES=RULES
@@ -48,6 +48,29 @@ def review_valid(r):
 
 def audit_valid(r):
     return isinstance(r,dict) and type(r.get('approved')) is bool and isinstance(r.get('issues'),list) and type(r.get('quality')) in (int,float) and 0<=r['quality']<=100
+
+def review_context(ctx):
+    """Keep every catalog ID and the evidence needed for edits, without repeated field names."""
+    c={k:v for k,v in ctx.items() if k!='catalog'}
+    cat=ctx.get('catalog') or {}
+    c['catalog']={k:[r[:9] for r in v] for k,v in cat.items()}
+    c['sources']=[{'title':s.get('title',''),'url':s.get('url','')} for s in (ctx.get('sources') or [])[:6]]
+    return c
+
+def review_metrics(m):
+    keep={k:m.get(k) for k in ('errors','road_components','river_components','river_gaps','route_gaps','facility_access_missing','road_fraction','independent_source_systems')}
+    keep['road_regions']=(m.get('road_regions') or [])[:6]
+    keep['river_regions']=(m.get('river_regions') or [])[:4]
+    counts=m.get('counts') or {}
+    keep['counts']={k:counts[k] for k in ('8','81','82','2','3','5','51','6') if k in counts}
+    return keep
+
+def review_history(history):
+    out=[]
+    for h in history[-2:]:
+        r=h.get('review') or {}
+        out.append({'round':h.get('round'),'issues':(r.get('issues') or [])[:3],'actions':(r.get('actions') or [])[:3],'rejected':(h.get('transaction') or {}).get('reason')})
+    return out
 
 def command_plan(plan,actions,ctx):
     p=copy.deepcopy(plan); rebuild=False
@@ -107,6 +130,8 @@ def run_city(city,out,rounds=10):
         e.details={'airport_details':copy.deepcopy(frame.airport_details),'facility_relocations':copy.deepcopy(frame.facility_relocations),'ports':ports,'source_road_stats':copy.deepcopy(frame.network_stats['roads']),'source_river_stats':copy.deepcopy(frame.network_stats['rivers'])}
         return e
     history=[]; seen=set(); accepted_actions=[]
+    # Deterministic repair runs before any AI review, so a review costs quota only when the
+    # hard rules are already satisfied or a genuinely new correction is needed.
     def report(e,p,m,status,i,review=None,reason=None):
         return {'version':VERSION,'city':city,'status':status,'round':i,'max_rounds':rounds,'center':[frame.lat,frame.lon],'center_policy':{k:center[k] for k in ('original_center','final_center','shift_km','omitted','main_river_guards')},'km':25,'tile_m':50,'tile_px':32,'model_trace':list(ai.MODEL_TRACE),'metrics':{**m,**e.details,'airports':e.airports,'notes':e.notes},'review':review,'stop_reason':reason,'plan':p,'edit_log':e.log,'map_sha256':digest(e.grid),'hidden_river_tiles':np.flatnonzero(e.hidden.ravel()).tolist(),'tunnel_underlying':{str(int(i)):3 for i in np.flatnonzero(e.grid.ravel()==82)},'sources':['OpenStreetMap contributors','AWS Terrain Tiles','Wikipedia contributors (research.json)']}
     def save(e,p,m,status,i,review=None,reason=None):
@@ -116,10 +141,10 @@ def run_city(city,out,rounds=10):
         regions=m.get('route_gaps',[])[:2]+sorted(m['road_regions'][1:],key=lambda r:r['tiles'])[:3]+m['river_regions'][1:2]
         imgs=[ai.small_image(raw),ai.png(e.grid)]+crop_pair(raw,e.grid,regions)
         schema='{"approved":false,"quality":0,"issues":["specific reason with coordinates/name"],"actions":[{"op":"connect_roads","max_gap":8}]}'
-        prompt=RULES+'\nReview the actual current tile map, not only its plan. Image 1 source OSM, 2 current map, remaining crop pairs annotated with tile coordinates. Score quality 0–100 based on geography, visible road clarity and density, water, facility and playability. If errors nonempty NEVER approve. Use concrete edits only, max 12 actions. Supported actions: connect_roads max_gap 0..8; connect_rivers; facility_access; trim_spur point [x,y] (unsupported short raster spur only); move_airport name, top_left [x,y] (existing airport, unchanged orientation, evidence and 5 tile margin checked); draw_road/draw_river points [[x,y],...] joining existing ends, each span <=32, total <=100; select/drop/width field roads or rivers, id from catalog, width 1..2 roads or 1..20 rivers, banks actual/narrow for rivers. Named road commands apply full named road. No arbitrary coordinates outside evidence. If previous edit rejected, propose a different approach. Return only JSON '+schema+'\n'+extra+'\n'+ai.packed({'context':ctx,'plan':p,'metrics':m,'previous_attempts':history[-2:]})
-        r=ai.call(prompt,imgs,stage=stage,max_tokens=4096)
+        prompt=RULES+'\nReview the actual current tile map, not only its plan. Image 1 source OSM, 2 current map, remaining crop pairs annotated with tile coordinates. Score quality 0–100 based on geography, visible road clarity and density, water, facility and playability. If errors nonempty NEVER approve. Use concrete edits only, max 12 actions. Supported actions: connect_roads max_gap 0..8 (links separate road parts along real mapped roads, so it also closes long gaps); connect_component point [x,y] or bbox [x0,y0,x1,y1] max_gap 0..8 (targets one isolated part); connect_rivers; facility_access; trim_spur point [x,y] (unsupported short raster spur only); move_airport name, top_left [x,y] (existing airport, unchanged orientation, evidence and 5 tile margin checked); draw_road/draw_river points [[x,y],...] joining existing ends, each span <=32, total <=100; select/drop/width field roads or rivers, id from catalog, width 1..2 roads or 1..20 rivers, banks actual/narrow for rivers. Named road commands apply full named road. No arbitrary coordinates outside evidence. A command that changes no tile is rejected automatically, so never repeat one. If previous edit rejected, propose a different approach. Return only JSON '+schema+'\n'+extra+'\n'+ai.packed({'context':review_context(ctx),'plan':p,'metrics':review_metrics(m),'previous_attempts':review_history(history)})
+        r=ai.call(prompt,imgs,stage=stage,max_tokens=3072)
         if not review_valid(r):
-            r=ai.call(prompt+'\nPrevious response invalid. Return exact review object with boolean approved, numeric quality, list issues and list actions; not a full plan.',imgs,stage=stage+'_schema_retry',max_tokens=4096)
+            r=ai.call(prompt+'\nPrevious response invalid. Return exact review object with boolean approved, numeric quality, list issues and list actions; not a full plan.',imgs,stage=stage+'_schema_retry',max_tokens=2048)
         if not review_valid(r): raise ValueError('invalid AI review schema')
         return r
     progress(out,code,'initial_draft'); e=build_editor(plan); (folder/'initial.png').write_bytes(ai.png(e.grid))
@@ -139,7 +164,7 @@ def run_city(city,out,rounds=10):
         if r['approved'] and not m['errors']:
             progress(out,code,'final_audit',i)
             try:
-                final=ai.call(RULES+'\nIndependent final audit. Verify actual source vs current map and metrics. Return JSON {"approved":true,"quality":0,"issues":[]}. Do not approve geographic errors or any hard errors. '+ai.packed({'context':ctx,'metrics':m,'plan':plan}),[ai.small_image(raw),ai.png(e.grid)],stage=f'v2_final_{i}',max_tokens=2500)
+                final=ai.call(RULES+'\nIndependent final audit. Verify actual source vs current map and metrics. Return JSON {"approved":true,"quality":0,"issues":[]}. Do not approve geographic errors or any hard errors. '+ai.packed({'context':review_context(ctx),'metrics':review_metrics(m),'plan':plan}),[ai.small_image(raw),ai.png(e.grid)],stage=f'v2_final_{i}',max_tokens=1500)
             except Exception as ex: reason='final audit unavailable: '+str(ex); break
             history[-1]['final_audit']=final; write(folder/'history.json',history)
             if audit_valid(final) and final['approved'] and not m['errors']:
@@ -194,6 +219,7 @@ def main():
         try:
             if not run_city(city,a.out,a.rounds): return 2
         except Exception as ex:
-            msg=str(ex).replace(os.getenv('GEMINI_API_KEY',''),'[redacted]'); write(a.out/(code+'.error.json'),{'city':city,'version':VERSION,'error':msg,'stage':getattr(ex,'stage','local_processing')}); progress(a.out,code,'error',reason=msg); traceback.print_exc(); return 1
+            msg=str(ex).replace(os.getenv('GEMINI_API_KEY',''),'[redacted]'); quota=isinstance(ex,ai.GeminiQuotaError)
+            write(a.out/(code+'.error.json'),{'city':city,'version':VERSION,'error':msg,'stage':getattr(ex,'stage','local_processing'),'api_quota':quota}); progress(a.out,code,'api_quota' if quota else 'error',reason=msg); traceback.print_exc(); return 1
     progress(a.out,None,'completed',completed=[c['code'] for c in chosen]); return 0
 if __name__=='__main__': sys.exit(main())

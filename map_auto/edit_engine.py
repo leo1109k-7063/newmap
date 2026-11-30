@@ -11,12 +11,18 @@ def roads(g): return np.isin(g,ROAD_CODES)
 def water(g): return np.isin(g,[2,81])
 def near(m,n=1): return nd.binary_dilation(m,structure=b.CROSS,iterations=n) if n else m.copy()
 
-def shortest(start,goal,allowed,preferred,max_new=8,limit=120):
-    """Bounded 4-neighbor path, minimizing invented cells first. No arbitrary water crossing."""
+def shortest(start,goal,allowed,preferred,max_new=8,limit=400,pad=40):
+    """Bounded 4-neighbor path, minimizing invented cells first. No arbitrary water crossing.
+    `preferred` cells are real mapped road evidence and cost nothing; only cells outside it
+    count against `max_new`, so a long detour along real roads is allowed when necessary.
+    """
     if not start.any() or not goal.any(): return []
-    # Restrict search to the vicinity of the target to keep it inexpensive.
-    distance=nd.distance_transform_cdt(~goal,metric='taxicab')
-    allowed=allowed & (distance<=limit)
+    # Restrict the search to the neighbourhood of both sides; a real route may exceed the
+    # straight-line gap, so the window is padded rather than distance-clipped.
+    ys,xs=np.where(start|goal)
+    y0=max(0,int(ys.min())-pad); y1=min(start.shape[0],int(ys.max())+pad+1)
+    x0=max(0,int(xs.min())-pad); x1=min(start.shape[1],int(xs.max())+pad+1)
+    allowed=allowed.copy(); allowed[:y0,:]=False; allowed[y1:,:]=False; allowed[:,:x0]=False; allowed[:,x1:]=False
     start=start & allowed; goal=goal & allowed
     h,w=start.shape; n=h*w
     sf=start.ravel(); gf=goal.ravel(); af=allowed.ravel(); pf=preferred.ravel()
@@ -37,7 +43,7 @@ def shortest(start,goal,allowed,preferred,max_new=8,limit=120):
         for j in (i-w if y else -1,i+w if y<h-1 else -1,i-1 if x else -1,i+1 if x<w-1 else -1):
             if j<0 or not af[j]: continue
             a=invented+int(not pf[j]); z=dist+1
-            if a>max_new or (a,z)>=(d[j],steps[j]): continue
+            if a>max_new or z>limit or (a,z)>=(d[j],steps[j]): continue
             d[j]=a; steps[j]=z; parent[j]=i; heapq.heappush(heap,(a,z,j))
     return []
 
@@ -54,7 +60,10 @@ class Editor:
         self.facility=np.isin(grid,[5,51,6]); self.facility_grid=grid.copy()
         self.required_road=roads(grid).copy()  # never erase selected raster route via local commands
         self.required_water=water(grid).copy()
-        self.road_preferred=self.corridor|self.road_source|roads(grid)
+        # Real mapped roads of every drivable class are the connection evidence.
+        self.connect=getattr(frame,'road_connect_corridor',self.corridor).copy()|self.corridor
+        self.connect_cross=getattr(frame,'road_connect_crossings',np.zeros_like(grid,bool)).copy()
+        self.road_preferred=self.corridor|self.road_source|self.connect|roads(grid)
         # Actual separate drainage systems are allowed. Quantization gaps up to 2 cells
         # are considered potentially connected only when both sides have source evidence.
         self.source_water=orthogonalize(self.river_source|self.hidden|self.required_water,self.terrain!=1)
@@ -74,22 +83,69 @@ class Editor:
             elif t==0 and self.grid[y,x]==81: continue
             else: raise ValueError('road path violates terrain')
     def road_allowed_now(self): return self.allowed_road() & (~water(self.grid)|self.cross)
-    def network_fix(self,max_gap=8):
-        max_gap=max(0,min(8,int(max_gap)))
-        g=self.grid; before=g.copy(); allowed=self.road_allowed_now(); sel=roads(g)
-        # Recover from actual road corridors first; preserve disconnected named routes.
-        joined,_=connected_network(sel,self.corridor,allowed,preserve=True)
-        self.paint_road(zip(*np.where(joined&~sel)))
-        # Short abstract links only on legal terrain. Each new link has at most 8
-        # off-source cells and cannot cross water or mountain without mapped support.
-        for _ in range(80):
+    def allowed_connect(self):
+        """Legal cells for a real-road connector: land, mapped road over mountain, real crossings."""
+        mountain_road=(self.terrain==3)&(self.connect|self.corridor|roads(self.grid))
+        return ~self.facility & ((self.terrain==0)|mountain_road|self.cross|self.connect_cross)
+    def paint_connect(self,path):
+        """Paint a path that follows mapped road evidence; classification stays evidence-based."""
+        changed=0
+        for y,x in path:
+            if self.facility[y,x]: continue
+            t=self.terrain[y,x]
+            if t==3: code=82
+            elif t==2 or self.grid[y,x] in (2,81):
+                if not (self.connect_cross[y,x] or self.cross[y,x]): continue
+                self.cross[y,x]=True; code=81
+            elif t==0: code=8
+            else: continue
+            if self.grid[y,x]!=code: self.grid[y,x]=code; changed+=1
+        return changed
+    def link_components(self,max_gap=8,target=None):
+        """Join disconnected road components along real mapped roads, not straight inventions."""
+        g=self.grid; links=[]
+        allowed=self.allowed_connect(); preferred=self.connect|self.corridor|self.road_source|roads(g)
+        sel=roads(g)
+        # 1) Real corridor repair (quantization gaps, mapped connecting roads).
+        joined,_=connected_network(sel,preferred,allowed,preserve=True)
+        add=joined&~sel
+        if add.any(): links.append({'kind':'corridor','tiles':self.paint_connect(zip(*np.where(add)))})
+        # 2) Bounded links for whatever is still separate.
+        for _ in range(40):
             lab,n,sizes=components(roads(g))
             if n<=1: break
             root=lab==int(np.argmax(sizes)); others=(lab>0)&~root
-            path=shortest(root,others,self.road_allowed_now(),self.road_preferred|roads(g),max_gap,80)
+            if target is not None: others=others&target
+            if not others.any(): break
+            path=shortest(root,others,allowed,preferred|roads(g),max_gap,400,pad=60)
+            if not path:
+                path=shortest(root,others,allowed,preferred|roads(g),max_gap,900,pad=500)
             if not path: break
-            self.paint_road(path)
-        self.log.append({'op':'connect_roads','changed':int((g!=before).sum()),'max_off_source':max_gap})
+            before=int(roads(g).sum()); self.paint_connect(path)
+            if int(roads(g).sum())<=before: break
+            links.append({'kind':'link','tiles':len(path)})
+        return links
+    def network_fix(self,max_gap=8,target=None):
+        max_gap=max(0,min(8,int(max_gap)))
+        g=self.grid; before=g.copy()
+        links=self.link_components(max_gap,target)
+        self.log.append({'op':'connect_roads','changed':int((g!=before).sum()),'max_off_source':max_gap,'links':links,'remaining_components':int(components(roads(g))[1])})
+    def drop_unlinkable_fragments(self,limit=6):
+        """Remove only tiny raster leftovers that no real road can reach and that carry no
+        selected route; a mapped named corridor is never deleted this way."""
+        removed=[]; g=self.grid; labs,n,sizes=components(roads(g))
+        if n<=1: return removed
+        root=int(np.argmax(sizes)); footprints=getattr(self,'route_footprints',{})
+        for i in range(1,n+1):
+            if i==root or sizes[i]>limit: continue
+            m=labs==i
+            if any((m&f).any() for f,_ in footprints.values()): continue
+            ys,xs=np.where(m)
+            for y,x in zip(ys,xs):
+                self.grid[y,x]=self.terrain[y,x]; self.required_road[y,x]=False
+            removed.append({'tiles':int(sizes[i]),'bbox':[int(xs.min()),int(ys.min()),int(xs.max()),int(ys.max())]})
+        if removed: self.log.append({'op':'drop_fragments','removed':removed})
+        return removed
     def facility_fix(self):
         for code in (5,6):
             lab,n,_=components(self.grid==code)
@@ -97,7 +153,7 @@ class Editor:
                 m=lab==i; touch=near(m)&~m
                 if (touch&roads(self.grid)).any(): continue
                 goal=touch&self.road_allowed_now()
-                path=shortest(roads(self.grid),goal,self.road_allowed_now(),self.road_preferred|roads(self.grid),8,120)
+                path=shortest(roads(self.grid),goal,self.road_allowed_now(),self.road_preferred|roads(self.grid),8,200)
                 if path: self.paint_road(path)
                 self.log.append({'op':'facility_access','code':code,'component':i,'path_tiles':len(path)})
     def river_fix(self):
@@ -115,13 +171,36 @@ class Editor:
         self.log.append({'op':'connect_rivers','changed':int((self.grid!=before).sum())})
     def auto(self):
         self.river_fix(); self.network_fix(); self.facility_fix()
+        if components(roads(self.grid))[1]>1: self.network_fix()
+        self.drop_unlinkable_fragments()
+        if components(roads(self.grid))[1]>1: self.network_fix()
         return self
     def point(self,p):
         if not isinstance(p,list) or len(p)!=2 or any(type(x)!=int or not 0<=x<500 for x in p): raise ValueError('tile coordinate [x,y] required')
         return p[1],p[0]
     def local(self,action):
         op=action.get('op')
+        before=self.grid.copy()
+        self._local(action)
+        # A command that changes nothing must not be repeated forever instead of fixing the map.
+        if np.array_equal(self.grid,before) and op in ('connect_roads','connect_component','connect_rivers','facility_access','draw_road','draw_river','trim_spur'):
+            raise ValueError('action produced no tile change')
+    def _local(self,action):
+        op=action.get('op')
         if op=='connect_roads': self.network_fix(action.get('max_gap',8)); return
+        if op=='connect_component':
+            target=None; point=action.get('point'); box=action.get('bbox')
+            labs,n,_=components(roads(self.grid))
+            if point is not None:
+                y,x=self.point(point)
+                if not 1<=labs[y,x]<=n: raise ValueError('point is not on a road component')
+                target=labs==int(labs[y,x])
+            elif isinstance(box,list) and len(box)==4 and all(type(v)==int for v in box):
+                x0,y0,x1,y1=box; m=np.zeros_like(self.grid,bool); m[max(0,y0):y1+1,max(0,x0):x1+1]=True
+                target=roads(self.grid)&m
+                if not target.any(): raise ValueError('bbox contains no road')
+            else: raise ValueError('connect_component needs point or bbox')
+            self.network_fix(action.get('max_gap',8),target=target); return
         if op=='connect_rivers': self.river_fix(); return
         if op=='facility_access': self.facility_fix(); return
         if op=='move_airport':

@@ -18,6 +18,19 @@ class GeminiError(RuntimeError):
         self.stage=stage
         super().__init__(f'Gemini {stage}: {message}')
 
+class GeminiQuotaError(GeminiError):
+    """Daily/account quota exhausted: retrying inside this run cannot help."""
+
+DAILY_QUOTA=re.compile(r'per[ _-]?day|perday|requests_per_day|per_day',re.I)
+RATE_DELAY=re.compile(r'"retryDelay"\s*:\s*"?(\d+(?:\.\d+)?)s|retry in (\d+(?:\.\d+)?)s',re.I)
+
+def rate_delay(text,default=30.0):
+    """Honour the server's own retry hint instead of hammering a per-minute limit."""
+    m=RATE_DELAY.search(text or '')
+    if not m: return default
+    try: return min(120.0,max(1.0,float(m.group(1) or m.group(2))))
+    except (TypeError,ValueError): return default
+
 
 # Stay with the last working model during this process, but retain model-specific caches.
 ACTIVE_MODEL=None
@@ -41,7 +54,8 @@ def call(prompt,images=(),stage="inference",max_tokens=8192):
     payload=json.dumps(body,ensure_ascii=False,separators=(',',':')).encode()
     models=model_order()
     timeout=max(60,min(600,int(os.getenv('GEMINI_READ_TIMEOUT','300'))))
-    attempts=2 if len(models)>1 else 3
+    attempts=3
+    rate_waits=int(os.getenv('GEMINI_RATE_WAIT_RETRIES','3'))
     failures=[]
     def cache_path(model):
         digest=hashlib.sha256(model.encode()+b'\0'+payload).hexdigest()
@@ -57,10 +71,11 @@ def call(prompt,images=(),stage="inference",max_tokens=8192):
         cached=b._read_cache(cache_path(model))
         if isinstance(cached,dict): return success(model,cached,True)
     for model in models:
-        last='unknown error'
+        last='unknown error'; i=0; waits=0
         print(f'GEMINI {stage} {model} request_bytes={len(payload)} timeout={timeout}s',flush=True)
-        for i in range(attempts):
-            print(f'GEMINI {stage} {model} attempt {i+1}/{attempts}',flush=True)
+        while i<attempts:
+            i+=1
+            print(f'GEMINI {stage} {model} attempt {i}/{attempts}',flush=True)
             try:
                 r=requests.post(f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent',headers={'x-goog-api-key':key},json=body,timeout=(15,timeout))
             except (requests.exceptions.Timeout,requests.exceptions.ConnectionError) as ex:
@@ -79,14 +94,21 @@ def call(prompt,images=(),stage="inference",max_tokens=8192):
                         b._write_cache(cache_path(model),result)
                         return success(model,result)
                 else:
-                    last=f'HTTP {r.status_code}: {r.text[:4000].replace(key,"[redacted]")}'
-                    # Authentication, malformed requests and quota errors are not capacity fallback.
-                    # A missing model can be skipped; do not retry it repeatedly.
+                    last=f'HTTP {r.status_code}: {r.text[:1500].replace(key,"[redacted]")}'
                     if r.status_code==404: break
+                    # Per-minute limits are transient: wait as the server asks and retry the
+                    # same stage instead of failing the whole city.
+                    if r.status_code==429:
+                        if DAILY_QUOTA.search(r.text or ''):
+                            raise GeminiQuotaError(stage,'daily quota exhausted: '+last)
+                        if waits<rate_waits:
+                            waits+=1; i-=1; delay=rate_delay(r.text); print(f'GEMINI {stage} rate limited; waiting {delay:.0f}s (retry {waits}/{rate_waits})',flush=True)
+                            time.sleep(delay); continue
+                        break
                     if r.status_code not in (500,502,503,504):
                         raise GeminiError(stage,'; '.join(failures+[model+': '+last]))
-            if i+1<attempts:
-                delay=15*(2**i)
+            if i<attempts:
+                delay=15*(2**(i-1))
                 print(f'GEMINI {stage} retry in {delay}s: {last[:300]}',flush=True)
                 time.sleep(delay)
         failures.append(model+': '+last)
