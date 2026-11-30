@@ -109,7 +109,13 @@ def run_city(city,out,rounds=10):
         # map sits inside the same band for every city and every run.
         if lock:
             def measure(q):
-                ed=build_editor(q,lock=False); ed.auto(); return ed,ed.metrics()
+                ed=build_editor(q,lock=False); ed.auto(); m=ed.metrics()
+                # Cells cut back by the dead-end rule are not free room for more named roads:
+                # the lock keeps the plan the same as before the cut, so cleaning a branch does
+                # not pull twelve new roads onto the map. The real fraction stays in the report.
+                m['road_fraction_after_prune']=m['road_fraction']
+                m['road_fraction']=(float(roads(ed.grid).sum())+int(ed.pruned.sum()))/ed.grid.size
+                return ed,m
             previous=(p.get('density_lock') or {}).get('roads')
             if isinstance(previous,list) and previous==[x['id'] for x in p.get('roads',[])]:
                 # This exact road set is already inside the band: one build, no lock loop.

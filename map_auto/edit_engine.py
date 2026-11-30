@@ -539,16 +539,16 @@ class Editor:
                 skipped.append({'from':[int(ex),int(ey)],'reason':'density floor'}); continue
             before=int(components(roads(self.grid))[1])
             half_before=sum(1 for a in self.bridge_audit() if not a['two_bank'])
-            saved=[(int(y),int(x),int(self.grid[y,x]),bool(self.required_road[y,x])) for y,x in cells]
-            for y,x,_,_ in saved:
+            saved=[(int(y),int(x),int(self.grid[y,x]),bool(self.required_road[y,x]),bool(self.cross[y,x])) for y,x in cells]
+            for y,x,_,_,_ in saved:
                 self.grid[y,x]=self.terrain[y,x]; self.required_road[y,x]=False
                 self.pruned[y,x]=True
                 if self.cross[y,x]: self.cross[y,x]=False
             # Cutting a branch must neither split the network nor leave a bridge deck that
             # reaches only one bank; either way the branch stays and the report says why.
             if int(components(roads(self.grid))[1])>before or sum(1 for a in self.bridge_audit() if not a['two_bank'])>half_before:
-                for y,x,v,q in saved:
-                    self.grid[y,x]=v; self.required_road[y,x]=q; self.pruned[y,x]=False
+                for y,x,v,q,k in saved:
+                    self.grid[y,x]=v; self.required_road[y,x]=q; self.pruned[y,x]=False; self.cross[y,x]=k
                 skipped.append({'from':[int(ex),int(ey)],'reason':'would split the network or a bridge'}); continue
             spent+=len(cells)
             removed.append({'from':[int(ex),int(ey)],'junction':[int(chain[-1][1]),int(chain[-1][0])],'tiles':len(cells)})
@@ -969,8 +969,10 @@ class Editor:
                     if road[v,u] or self.facility[v,u]: continue
                     if self.terrain[v,u]==0: code=8
                     elif self.terrain[v,u]==3 and 82 in codes: code=82
-                    elif self.terrain[v,u]==2 and codes=={81} and (self.cross[v,u] or self.river_source[v,u]):
-                        # A diagonal staircase bridge is still one deck: fill its own cell.
+                    elif self.terrain[v,u]==2 and 81 in codes and (self.cross[v,u] or self.river_source[v,u]):
+                        # A diagonal staircase bridge is still one deck: fill its own cell. A deck
+                        # that meets the far-bank road corner-to-corner gets the same one cell,
+                        # so the crossing is four-neighbour walkable on both banks.
                         self.grid[v,u]=81; self.cross[v,u]=True; added+=1; added_here+=1; break
                     else: continue
                     self.grid[v,u]=code; added+=1; added_here+=1; break
