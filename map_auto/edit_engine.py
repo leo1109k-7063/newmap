@@ -85,7 +85,7 @@ class Editor:
     def road_allowed_now(self): return self.allowed_road() & (~water(self.grid)|self.cross)
     def allowed_connect(self):
         """Legal cells for a real-road connector: land, mapped road over mountain, real crossings."""
-        mountain_road=(self.terrain==3)&(self.connect|self.corridor|roads(self.grid))
+        mountain_road=(self.terrain==3)&(self.connect|self.corridor|self.mountain|roads(self.grid))
         return ~self.facility & ((self.terrain==0)|mountain_road|self.cross|self.connect_cross)
     def paint_connect(self,path):
         """Paint a path that follows mapped road evidence; classification stays evidence-based."""
