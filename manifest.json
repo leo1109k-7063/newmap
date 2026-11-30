@@ -4,26 +4,38 @@
     "SEO": {
       "code": "SEO",
       "name": "서울",
-      "status": "AI_APPROVED",
-      "round": 0,
+      "status": "REVIEW_REQUIRED",
+      "round": 10,
       "road_components": 1,
-      "river_components": 2,
-      "road_fraction": 0.05854,
-      "errors": [],
-      "issues": [],
+      "river_components": 3,
+      "road_fraction": 0.071924,
+      "errors": [
+        "선택 도로 주요 구간 누락: 2",
+        "양안 미연결 교량: 2",
+        "도로 밀도 고정 상한 초과: 0.072 > 0.043"
+      ],
+      "issues": [
+        "Road density 0.0719 exceeds upper band limit of 0.0425"
+      ],
       "center": [
         37.5666791,
         126.9782914
       ],
-      "map_sha256": "5c595d80baae10bbef369da3b140f8022a94aafee66909c1ffc88c81c0b69df6",
-      "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46367153971",
-      "updated": "2026-11-30T06:35:14Z",
+      "map_sha256": "15d95f3dce94bfe3dd70cdbfaa3929b21fb6aa1f1e895c1b735aed59220c1132",
+      "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46370066813",
+      "updated": "2026-11-30T07:24:06Z",
       "approved_available": true,
       "reference": true
     }
   },
   "last_run": {
-    "url": "https://github.com/leo1109k-7063/newmap/actions/runs/46369709122",
-    "workflow_result": "skipped"
+    "version": "2.2.0",
+    "city": "SEO",
+    "stage": "review_required",
+    "round": 10,
+    "max_rounds": 10,
+    "updated": "2026-11-30T07:24:01Z",
+    "url": "https://github.com/leo1109k-7063/newmap/actions/runs/46370066813",
+    "workflow_result": "failure"
   }
 }
