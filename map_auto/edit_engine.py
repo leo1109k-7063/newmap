@@ -525,6 +525,16 @@ class Editor:
                 skipped.append({'from':[int(ex),int(ey)],'reason':'facility access'}); continue
             if any(self.grid[y,x] not in (8,81,82) for y,x in cells):
                 skipped.append({'from':[int(ex),int(ey)],'reason':'not a plain road run'}); continue
+            # A branch can carry a whole bridge deck. Cutting the road but not the deck would
+            # leave a deck reaching one bank, so the deck goes with the branch; if that would
+            # disconnect a road on the far bank, the cut is rolled back below.
+            deck_extra=[]
+            if any(self.grid[y,x]==81 for y,x in cells):
+                deck=nd.label(self.grid==81,structure=np.ones((3,3),bool))[0]
+                branch=set(cells); deck_extra=[]
+                for i in {int(deck[y,x]) for y,x in cells if self.grid[y,x]==81}:
+                    deck_extra.extend(c for c in zip(*np.where(deck==i)) if c not in branch)
+                cells=cells+deck_extra
             if spent+len(cells)>cap:
                 skipped.append({'from':[int(ex),int(ey)],'reason':'density floor'}); continue
             before=int(components(roads(self.grid))[1])
@@ -533,6 +543,7 @@ class Editor:
             for y,x,_,_ in saved:
                 self.grid[y,x]=self.terrain[y,x]; self.required_road[y,x]=False
                 self.pruned[y,x]=True
+                if self.cross[y,x]: self.cross[y,x]=False
             # Cutting a branch must neither split the network nor leave a bridge deck that
             # reaches only one bank; either way the branch stays and the report says why.
             if int(components(roads(self.grid))[1])>before or sum(1 for a in self.bridge_audit() if not a['two_bank'])>half_before:
@@ -1050,6 +1061,9 @@ class Editor:
         self.connect_around_facilities()
         self.prune_dead_ends()
         self.protect_facilities()
+        # A cut can leave a bridge deck that now reaches one bank only, so the bridge rule
+        # gets the next word, and any end a removed deck leaves is settled once more.
+        self.fix_bridges(); self.prune_dead_ends(); self.protect_facilities()
         if len(self.unallowed_open_ends())>0: self.prune_dead_ends()
         # The 'not connected' note belongs to the pre-repair draft; a fragment dropped since then
         # must not leave it behind in an approved report.
