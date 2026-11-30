@@ -2,24 +2,22 @@
   "code": "SEO",
   "name": "서울",
   "status": "REVIEW_REQUIRED",
-  "round": 10,
+  "round": 0,
   "road_components": 1,
   "river_components": 3,
-  "road_fraction": 0.071924,
+  "road_fraction": 0.041796,
   "errors": [
-    "선택 도로 주요 구간 누락: 2",
-    "양안 미연결 교량: 2",
-    "도로 밀도 고정 상한 초과: 0.072 > 0.043"
+    "양안 미연결 교량: 12"
   ],
   "issues": [
-    "Road density 0.0719 exceeds upper band limit of 0.0425"
+    "양안 미연결 교량: 12 bridges failing to connect fully to roads on both banks."
   ],
   "center": [
     37.5666791,
     126.9782914
   ],
-  "map_sha256": "15d95f3dce94bfe3dd70cdbfaa3929b21fb6aa1f1e895c1b735aed59220c1132",
-  "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46370066813",
-  "updated": "2026-11-30T07:24:06Z",
+  "map_sha256": "61312e3db9882d843d1e031e5435a4ab4cbfaa1d0000e637b6ce3890de2990fe",
+  "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46374098743",
+  "updated": "2026-11-30T07:34:47Z",
   "approved_available": true
 }
