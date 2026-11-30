@@ -1,21 +1,19 @@
 {
   "code": "SEO",
   "name": "서울",
-  "status": "REVIEW_REQUIRED",
+  "status": "AI_APPROVED",
   "round": 0,
   "road_components": 1,
-  "river_components": 3,
-  "road_fraction": 0.037976,
+  "river_components": 2,
+  "road_fraction": 0.03678,
   "errors": [],
-  "issues": [
-    "공항·항구 관통 도로: Airport A2 detouring is pending verification to ensure full 1-cell outer ring routing with zero crossings."
-  ],
+  "issues": [],
   "center": [
     37.5666791,
     126.9782914
   ],
-  "map_sha256": "7d4138c2b2e7ab098bcf15401e378628460e74d552122178681c78b0593e4c0e",
-  "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46384860046",
-  "updated": "2026-11-30T08:54:02Z",
+  "map_sha256": "732970253183ad8fe3beea5bce526e29e903e054dd38caf9d95a7d1c3e575fbb",
+  "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46386053302",
+  "updated": "2026-11-30T09:07:31Z",
   "approved_available": true
 }
