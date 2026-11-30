@@ -499,8 +499,9 @@ class Editor:
         """Rule 1, last word: every road ends at a junction, a frame exit, or an airport,
         port or pier boundary. Ends left in open ground after the joining passes are cut
         back to the first junction they came from, so no branch dangles in a field.
-        A branch that serves a facility, carries a bridge, or would drop the fixed density
-        band below its floor is left for the report instead of being cut.
+        A branch that serves a facility, would split the network, would leave a bridge deck
+        on one bank only, or would drop the fixed density band below its floor is left for
+        the report instead of being cut.
         """
         lo=rp.density_band()[0]; size=self.grid.size
         current=int(roads(self.grid).sum()); floor=math.ceil(lo*size)
@@ -522,27 +523,22 @@ class Editor:
                 continue
             if any(ring[y,x] for y,x in cells):
                 skipped.append({'from':[int(ex),int(ey)],'reason':'facility access'}); continue
-            if any(self.grid[y,x]==81 for y,x in cells):
-                # A bridge inside the branch goes with it, but only when the whole deck is in
-                # this branch: half a deck left over the water would be a new defect.
-                deck=nd.label(self.grid==81,structure=np.ones((3,3),bool))[0]
-                labels={int(deck[y,x]) for y,x in cells if self.grid[y,x]==81}
-                branch=set(cells)
-                if any(set(zip(*np.where(deck==i)))-branch for i in labels):
-                    skipped.append({'from':[int(ex),int(ey)],'reason':'bridge deck continues'}); continue
             if any(self.grid[y,x] not in (8,81,82) for y,x in cells):
                 skipped.append({'from':[int(ex),int(ey)],'reason':'not a plain road run'}); continue
             if spent+len(cells)>cap:
                 skipped.append({'from':[int(ex),int(ey)],'reason':'density floor'}); continue
             before=int(components(roads(self.grid))[1])
+            half_before=sum(1 for a in self.bridge_audit() if not a['two_bank'])
             saved=[(int(y),int(x),int(self.grid[y,x]),bool(self.required_road[y,x])) for y,x in cells]
             for y,x,_,_ in saved:
                 self.grid[y,x]=self.terrain[y,x]; self.required_road[y,x]=False
                 self.pruned[y,x]=True
-            if int(components(roads(self.grid))[1])>before:
+            # Cutting a branch must neither split the network nor leave a bridge deck that
+            # reaches only one bank; either way the branch stays and the report says why.
+            if int(components(roads(self.grid))[1])>before or sum(1 for a in self.bridge_audit() if not a['two_bank'])>half_before:
                 for y,x,v,q in saved:
                     self.grid[y,x]=v; self.required_road[y,x]=q; self.pruned[y,x]=False
-                skipped.append({'from':[int(ex),int(ey)],'reason':'would split the network'}); continue
+                skipped.append({'from':[int(ex),int(ey)],'reason':'would split the network or a bridge'}); continue
             spent+=len(cells)
             removed.append({'from':[int(ex),int(ey)],'junction':[int(chain[-1][1]),int(chain[-1][0])],'tiles':len(cells)})
         if removed or skipped:
@@ -1174,10 +1170,13 @@ class Editor:
         if ((g==82)&(self.terrain!=3)).any(): errors.append('산 외 터널')
         if (g[self.facility]!=self.facility_grid[self.facility]).any(): errors.append('시설 임의 변경')
         route_gaps=[]
+        # Cells cut on purpose by prune_dead_ends(), and their 8-cell neighbourhood, are not
+        # counted as a lost route: the painted line can sit a few cells off the source line.
+        near_pruned=nd.binary_dilation(self.pruned,structure=b.CROSS,iterations=8) if self.pruned.any() else self.pruned
         if getattr(self,'route_footprints',{}):
             d=nd.distance_transform_edt(~r) if r.any() else np.full(g.shape,1000)
             for ident,(footprint,name) in self.route_footprints.items():
-                absent=footprint&(d>8)&~self.pruned; total=int(footprint.sum()); lost=int(absent.sum())
+                absent=footprint&(d>8)&~near_pruned; total=int(footprint.sum()); lost=int(absent.sum())
                 if lost>=max(8,math.ceil(total*.08)):
                     yy,xx=np.where(absent)
                     route_gaps.append({'id':ident,'name':name,'missing_tiles':lost,'source_tiles':total,'bbox':[int(xx.min()),int(yy.min()),int(xx.max()),int(yy.max())]})

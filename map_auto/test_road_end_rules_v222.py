@@ -83,6 +83,24 @@ class DeadEndRule(unittest.TestCase):
         self.assertEqual(e.metrics()['bridges']['half_connected'],0)
         self.assertEqual(e.open_ends(),[])
 
+    def test_branch_cut_that_would_leave_a_half_bridge_is_rolled_back(self):
+        """If cutting the branch leaves a bridge deck reaching only one bank, the cut is
+        taken back and the branch stays; the report records why."""
+        from unittest import mock
+        g=tee(); t=np.zeros_like(g)
+        g[225:230,300]=81; t[225:230,300]=2
+        g[224,0:N]=8                                           # far-bank road on the deck
+        e=editor(g,t); before=e.grid.copy()
+        real=Editor.bridge_audit; calls={'n':0}
+        def audit(self):
+            calls['n']+=1
+            if calls['n']==1: return real(self)
+            return [{'two_bank':False,'cells':1,'contacts':1,'id':1,'bbox':[0,0,0,0]}]
+        with mock.patch.object(Editor,'bridge_audit',audit):
+            e.prune_dead_ends()
+        self.assertTrue(np.array_equal(before,e.grid))
+        self.assertEqual(e.log[-1]['not_pruned'][0]['reason'],'would split the network or a bridge')
+
     def test_density_floor_stops_the_cut(self):
         g=tee(); e=editor(g); before=e.grid.copy()
         self.assertEqual(e.prune_dead_ends(max_tiles=0),[])
