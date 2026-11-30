@@ -18,6 +18,10 @@ on:
         description: 'Only publish/update management page'
         type: boolean
         default: false
+      use_cache:
+        description: 'Use existing AI cache (false = new cache: every Gemini stage is called fresh)'
+        type: boolean
+        default: true
 permissions:
   contents: read
 concurrency:
@@ -68,11 +72,14 @@ jobs:
           CODES: ${{ inputs.codes }}
           LIMIT: ${{ inputs.limit }}
           ROUNDS: ${{ inputs.rounds }}
+          NEWMAP_NO_AI_CACHE: ${{ inputs.use_cache == false && '1' || '' }}
         run: |
           read -r -a codes <<< "$CODES"
           city_args=()
           if [ -f cities.json ]; then city_args=(--cities cities.json); fi
-          python map_auto/run_v2.py --limit "$LIMIT" --rounds "$ROUNDS" "${city_args[@]}" --codes "${codes[@]}"
+          fresh_args=()
+          if [ "$NEWMAP_NO_AI_CACHE" = 1 ]; then fresh_args=(--no-ai-cache); echo 'AI cache: fresh (use_cache=false)'; else echo 'AI cache: reuse (use_cache=true)'; fi
+          python map_auto/run_v2.py --limit "$LIMIT" --rounds "$ROUNDS" "${fresh_args[@]}" "${city_args[@]}" --codes "${codes[@]}"
       - uses: actions/cache/save@v4
         if: ${{ always() && !cancelled() && !inputs.publish_only }}
         with:
