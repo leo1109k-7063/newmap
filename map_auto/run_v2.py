@@ -40,8 +40,10 @@ def crop_pair(raw,g,regions):
     return tiles
 
 def score(m):
-    # Hard errors first; soft road density only a tie-breaker, never a universal quality cutoff.
-    return (len(m['errors']),max(0,m['road_components']-1)+sum(x['parts']-1 for x in m['river_gaps'])+len(m['facility_access_missing'])+sum(x['missing_tiles'] for x in m.get('route_gaps',[])),max(0,m['road_fraction']-ai.rp.density_band()[1]))
+    # Hard errors first, then how many defects sit behind one error string; density is not a
+    # universal quality cutoff but it must stay inside the fixed band.
+    broken=(m.get('bridges') or {}).get('half_connected',0)+max(0,m['road_components']-1)+sum(x['parts']-1 for x in m['river_gaps'])+len(m['facility_access_missing'])+sum(x['missing_tiles'] for x in m.get('route_gaps',[]))+(len(m.get('short_gap_ends') or []))
+    return (len(m['errors']),broken,max(0,m['road_fraction']-ai.rp.density_band()[1]))
 
 def review_valid(r):
     return isinstance(r,dict) and type(r.get('approved')) is bool and isinstance(r.get('issues'),list) and isinstance(r.get('actions'),list) and type(r.get('quality')) in (int,float) and 0<=r['quality']<=100

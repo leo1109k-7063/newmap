@@ -221,7 +221,9 @@ class Editor:
         """Every bridge (81) must reach a road on both banks. A run whose road contact all
         sits on one side is a bridge that stops over the water and is not acceptable.
         """
-        bm=self.grid==81; lab,n=nd.label(bm,structure=b.CROSS)
+        # A diagonal staircase of 81 cells is one bridge deck, so label it with 8 neighbours
+        # (the game still needs a 4-neighbour deck, which link_diagonal_touches fills).
+        bm=self.grid==81; lab,n=nd.label(bm,structure=np.ones((3,3),bool))
         land_road=np.isin(self.grid,[8,82]); out=[]
         for i in range(1,n+1):
             m=lab==i; ys,xs=np.where(m)
@@ -263,6 +265,27 @@ class Editor:
                     return water,land,(v,u)
                 dist[(v,u)]=dd+1; parent[(v,u)]=cur; q.append((v,u))
         return None
+    def _complete_bridge_span(self,comp,max_steps=8):
+        """A one- or two-cell bridge often sits one cell from the road on the far bank, or
+        corner-to-corner with it. Walk straight over the water from the bridge to that road.
+        Returns (water_cells, target) or None.
+        """
+        road=np.isin(self.grid,[8,82]); H,W=self.grid.shape
+        for y,x in zip(*np.where(comp)):
+            for dy,dx in ((-1,0),(1,0),(0,-1),(0,1)):
+                water=[]; land=[]
+                for k in range(1,max_steps+1):
+                    v,u=y+dy*k,x+dx*k
+                    if not (0<=v<H and 0<=u<W) or comp[v,u]: break
+                    if road[v,u] and self.terrain[v,u] in (0,3):
+                        # The road must lie beyond water, never along the same bank.
+                        if water: return water,land,(v,u)
+                        break
+                    t=self.terrain[v,u]
+                    if not road[v,u] and not self.facility[v,u] and t==2: water.append((v,u)); continue
+                    if not road[v,u] and not self.facility[v,u] and t==0: land.append((v,u)); continue
+                    break
+        return None
     def fix_bridges(self,max_span=30):
         """Bridge rule: finish the crossing to the opposite bank, or remove the pointless
         protrusion and restore the river. Never leave a bridge hanging over water.
@@ -270,7 +293,7 @@ class Editor:
         extended=[]; removed=[]; unresolved=[]
         self.link_diagonal_touches()
         for _ in range(4):
-            lab,n=nd.label(self.grid==81,structure=b.CROSS)
+            lab,n=nd.label(self.grid==81,structure=np.ones((3,3),bool))
             bad=[a for a in self.bridge_audit() if not a['two_bank']]
             if not bad: break
             progress=False
@@ -294,7 +317,8 @@ class Editor:
                         if t in (0,3): hit=(y,x); break
                         if t!=2: break  # sea or facility: never bridge over it
                         path.append((y,x))
-                    if hit is None or not path: continue
+                    if hit is None: continue
+                    if not path and abs(hit[0]-ey)+abs(hit[1]-ex)>1: continue
                     road=np.isin(self.grid,[8,82])
                     allowed=(~self.facility)&(self.terrain==0)
                     start=np.zeros_like(road); start[hit]=True
@@ -325,7 +349,7 @@ class Editor:
                     reach=self._bridge_reach(ey,ex,d,m)
                     if not reach: continue
                     water,land,target=reach
-                    if not water: continue
+                    if not water and not land: continue
                     if any(self.connect_code(y,x) is None for y,x in water): continue
                     for y,x in water:
                         self.grid[y,x]=81; self.cross[y,x]=True; self.required_road[y,x]=True
@@ -338,6 +362,16 @@ class Editor:
                     extended.append({'bridge':a['id'],'from':[int(ex),int(ey)],'to':[int(target[1]),int(target[0])],'added':len(water)+len(land)})
                     done=True; progress=True; break
                 if done: continue
+                # A short bridge may only be one or two cells from the far-bank road.
+                span=self._complete_bridge_span(m)
+                if span:
+                    water,land,target=span
+                    for y,x in water:
+                        self.grid[y,x]=81; self.cross[y,x]=True; self.required_road[y,x]=True
+                    for y,x in land:
+                        if self.terrain[y,x]==0: self.grid[y,x]=8; self.required_road[y,x]=True
+                    extended.append({'bridge':a['id'],'from':a['bbox'][:2],'to':[int(target[1]),int(target[0])],'added':len(water)+len(land)})
+                    progress=True; continue
                 # No opposite bank can be reached: this protrusion leads nowhere.
                 before=int(components(roads(self.grid))[1])
                 saved=[(int(y),int(x),int(self.grid[y,x])) for y,x in zip(*np.where(m))]
@@ -482,6 +516,9 @@ class Editor:
         r=roads(self.grid)
         if not r.any(): return 0
         keep=r&near(self.facility,1)
+        # Keep the landfall of every bridge: thinning the bank road away from a bridge end
+        # would leave the crossing hanging over water.
+        keep|=nd.binary_dilation(self.grid==81,structure=b.CROSS)&r
         edges=np.zeros_like(r); edges[[0,-1],:]=True; edges[:,[0,-1]]=True
         S=skeletonize(r)|keep|(r&edges)
         allowed=(~self.facility)&np.isin(self.terrain,[0,2,3])
@@ -597,6 +634,9 @@ class Editor:
                     if road[v,u] or self.facility[v,u]: continue
                     if self.terrain[v,u]==0: code=8
                     elif self.terrain[v,u]==3 and 82 in codes: code=82
+                    elif self.terrain[v,u]==2 and codes=={81} and (self.cross[v,u] or self.river_source[v,u]):
+                        # A diagonal staircase bridge is still one deck: fill its own cell.
+                        self.grid[v,u]=81; self.cross[v,u]=True; added+=1; added_here+=1; break
                     else: continue
                     self.grid[v,u]=code; added+=1; added_here+=1; break
             if not added_here: break

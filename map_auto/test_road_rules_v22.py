@@ -149,3 +149,28 @@ class FullPass(unittest.TestCase):
         self.assertFalse(m['errors'],m['errors'])
 
 if __name__=='__main__': unittest.main()
+
+class ThinningAndBridges(unittest.TestCase):
+    def test_thin_keeps_the_bank_road_next_to_a_bridge(self):
+        g=np.zeros((500,500),np.uint8); t=np.zeros_like(g)
+        t[:,200:211]=2; g[:,200:211]=2
+        g[250,180:200]=8; g[250,211:240]=8; g[250,200:211]=81
+        g[251,180:200]=8; g[251,211:240]=8          # two-cell thick bank roads
+        e=make(g,t); e.required_road[:]=False
+        e.auto(); m=e.metrics()
+        self.assertEqual(m['bridges']['half_connected'],0,m['bridges'])
+        self.assertEqual(m['road_components'],1)
+        self.assertFalse([x for x in m['errors'] if '교량' in x])
+
+class ShortBridges(unittest.TestCase):
+    def test_single_cell_bridge_reaches_a_diagonal_far_road(self):
+        g=np.zeros((500,500),np.uint8); t=np.zeros_like(g)
+        t[:,100:104]=2; g[:,100:104]=2
+        g[200,60:100]=8; g[200,104:150]=8              # both banks
+        g[200,100:103]=81                               # bridge one cell short of the far bank
+        e=make(g,t); e.required_road[:]=False
+        before=e.metrics()['bridges']['half_connected']
+        e.fix_bridges()
+        self.assertLessEqual(before,1)
+        self.assertEqual(e.metrics()['bridges']['half_connected'],0)
+        self.assertEqual(components(roads(e.grid))[1],1)
