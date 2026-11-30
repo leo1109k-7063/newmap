@@ -24,7 +24,8 @@ class ReviewV2(unittest.TestCase):
     def test_bare_plan_review_requests_targeted_connectivity_revision(self):
         bare=dict(self.plan,reason='Unwrapped plan, not a valid review')
         with patch.object(ai,'call',return_value={'roads':[{'id':'D1','width':1},{'id':'D2','width':1}]}) as call:
-            nxt=ai.next_revision(bare,self.plan,self.ctx,{'road_fraction':.04732,'connectivity':{'roads':{'review_required':True}}},[],'A1','revise')
+            # Inside the fixed 3.75-4.25% band, so density is not what the review is asking about.
+            nxt=ai.next_revision(bare,self.plan,self.ctx,{'road_fraction':.0400,'connectivity':{'roads':{'review_required':True}}},[],'A1','revise')
         self.assertEqual([x['id'] for x in nxt['roads']],['D1','D2'])
         self.assertEqual(nxt['rivers'],self.plan['rivers'])
         self.assertTrue(call.call_args.kwargs['stage'].endswith('_named_connectivity_v3'))

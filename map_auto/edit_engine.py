@@ -271,19 +271,17 @@ class Editor:
                         path.append((y,x))
                     if hit is None or not path: continue
                     road=np.isin(self.grid,[8,82])
-                    cand=[(v,u) for v in range(hit[0]-2,hit[0]+3) for u in range(hit[1]-2,hit[1]+3)
-                          if 0<=v<500 and 0<=u<500 and road[v,u] and self.terrain[v,u] in (0,3)]
-                    if not cand: continue
-                    cand.sort(key=lambda q:(abs(q[0]-hit[0])+abs(q[1]-hit[1]),q))
-                    target=cand[0]
                     allowed=(~self.facility)&(self.terrain==0)
-                    if abs(hit[0]-target[0])+abs(hit[1]-target[1])<=1:
-                        join=[hit]   # the far bank is already the road the bridge heads into
+                    start=np.zeros_like(road); start[hit]=True
+                    # The landfall is often a few tiles off the far-bank road: reach it along
+                    # real road evidence, with at most eight invented cells on dry land.
+                    goal=road&np.isin(self.terrain,[0,3])
+                    if goal[hit]:
+                        join=[hit]; target=hit
                     else:
-                        start=np.zeros_like(road); start[hit]=True; goal=np.zeros_like(road); goal[target]=True
-                        # A solid link from the landfall to the road it heads into, on dry land only.
-                        join=shortest(start,goal,allowed,roads(self.grid),max_new=4,limit=5,pad=8)
-                    if not join: continue
+                        join=shortest(start,goal,allowed,roads(self.grid),max_new=8,limit=12,pad=16)
+                        target=tuple(join[-1]) if join else None
+                    if not join or target is None: continue
                     for y,x in path:
                         self.grid[y,x]=81; self.cross[y,x]=True; self.required_road[y,x]=True
                     for y,x in join:
