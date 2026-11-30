@@ -4,16 +4,16 @@
   "status": "AI_APPROVED",
   "round": 0,
   "road_components": 1,
-  "river_components": 2,
-  "road_fraction": 0.039724,
+  "river_components": 4,
+  "road_fraction": 0.036896,
   "errors": [],
   "issues": [],
   "center": [
     37.5666791,
     126.9782914
   ],
-  "map_sha256": "c11a252d25384b67b74c0638f225ef1906fcd6e69707768eb1d0096fc273804d",
-  "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46389749230",
-  "updated": "2026-11-30T09:25:28Z",
+  "map_sha256": "4b8123ed8bf08d3d39082cd67e75dd79196ec1ec5002d6f6f767e473808de050",
+  "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46391664602",
+  "updated": "2026-11-30T09:37:40Z",
   "approved_available": true
 }
