@@ -2,18 +2,18 @@
   "code": "SEO",
   "name": "서울",
   "status": "AI_APPROVED",
-  "round": 2,
+  "round": 0,
   "road_components": 1,
   "river_components": 3,
-  "road_fraction": 0.041312,
+  "road_fraction": 0.04182,
   "errors": [],
   "issues": [],
   "center": [
     37.5666791,
     126.9782914
   ],
-  "map_sha256": "fe96d1b46365ba3f1ca81b0055f8c97958013451ec4d1dd63103c5edf8265718",
-  "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46375727253",
-  "updated": "2026-11-30T07:45:55Z",
+  "map_sha256": "e7558f1bebd767ae54ff8ccebfef59a1d6c24f4196ef3919020ce828b873eedd",
+  "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46377664873",
+  "updated": "2026-11-30T08:02:38Z",
   "approved_available": true
 }
