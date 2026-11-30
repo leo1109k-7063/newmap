@@ -108,6 +108,12 @@ def run_city(city,out,rounds=10):
         if lock:
             def measure(q):
                 ed=build_editor(q,lock=False); ed.auto(); return ed,ed.metrics()
+            previous=(p.get('density_lock') or {}).get('roads')
+            if isinstance(previous,list) and previous==[x['id'] for x in p.get('roads',[])]:
+                # This exact road set is already inside the band: one build, no lock loop.
+                ed=build_editor(p,lock=False); ed.auto()
+                ed.details=dict(getattr(ed,'details',{}) or {}); ed.details['density_lock']=p.get('density_lock')
+                return ed,p
             e,used,mm,info=ai.lock_road_density(p,ctx,measure)
             e.details=dict(getattr(e,'details',{}) or {}); e.details['density_lock']=info
             return e,used
@@ -157,7 +163,7 @@ def run_city(city,out,rounds=10):
         return r
     progress(out,code,'initial_draft'); e,plan=build_editor(plan); (folder/'initial.png').write_bytes(ai.png(e.grid))
     progress(out,code,'algorithm_repair'); e.auto(); m=e.metrics(); best=(e.clone(),copy.deepcopy(plan),m,0,None); save(e,plan,m,'REVIEW_PENDING',0)
-    last_review=None; reason='maximum AI revisions reached'
+    last_review=None; reason='maximum AI revisions reached'; stalled=0; previous_state=None
     # Initial review plus at most ten revision transactions. Rejected/no-op edits consume a round.
     for i in range(rounds+1):
         progress(out,code,'ai_review',i,errors=m['errors'])
@@ -165,6 +171,13 @@ def run_city(city,out,rounds=10):
         except Exception as ex:
             reason='AI review unavailable: '+str(ex); break
         last_review=r; history.append({'round':i,'map':digest(e.grid),'metrics':m,'review':r}); write(folder/'history.json',history)
+        # A review that keeps describing the same map and the same errors is not progress.
+        state=(digest(e.grid),tuple(sorted(m['errors'])))
+        stalled=stalled+1 if state==previous_state else 0
+        previous_state=state
+        if stalled>=3:
+            reason='same map and same errors for 3 reviews; stopped instead of spending more revisions'
+            break
         # Best reviewed candidate: hard validation dominates AI quality, then density.
         old=best[4]; rank=lambda mm,rr:(*score(mm)[:2],-(rr or {}).get('quality',-1),score(mm)[2])
         if rank(m,r)<rank(best[2],old): best=(e.clone(),copy.deepcopy(plan),copy.deepcopy(m),i,copy.deepcopy(r))

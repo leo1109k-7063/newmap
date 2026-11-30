@@ -238,6 +238,31 @@ class Editor:
             out.append({'id':int(i),'cells':int(m.sum()),'contacts':len(contacts),'two_bank':bool(two_bank),
                         'bbox':[int(xs.min()),int(ys.min()),int(xs.max()),int(ys.max())]})
         return out
+    def _bridge_reach(self,ey,ex,d,comp,max_steps=14):
+        """Last resort for a bridge that stops in the water: walk over water and onto the bank
+        to the nearest road ahead (the far bank is often offset from the bridge's own line).
+        Returns (water_cells, land_cells, target) or None.
+        """
+        H,W=self.grid.shape; road=np.isin(self.grid,[8,82])
+        dist={(ey,ex):0}; parent={(ey,ex):None}; q=collections.deque([(ey,ex)])
+        while q:
+            cur=q.popleft(); dd=dist[cur]
+            if dd>=max_steps: continue
+            for dy,dx in ((-1,0),(1,0),(0,-1),(0,1)):
+                v,u=cur[0]+dy,cur[1]+dx
+                if not (0<=v<H and 0<=u<W) or (v,u) in dist or comp[v,u] or self.facility[v,u]: continue
+                if self.terrain[v,u] not in (0,2): continue
+                if road[v,u]:
+                    vec=np.array([u-ex,v-ey],float); n=np.linalg.norm(vec)
+                    if n and float(vec@d)/n<0.3: continue
+                    path=[]; c=cur
+                    while c is not None and c!=(ey,ex): path.append(c); c=parent[c]
+                    path=path[::-1]
+                    water=[q2 for q2 in path if self.terrain[q2]==2]
+                    land=[q2 for q2 in path if self.terrain[q2]!=2]
+                    return water,land,(v,u)
+                dist[(v,u)]=dd+1; parent[(v,u)]=cur; q.append((v,u))
+        return None
     def fix_bridges(self,max_span=30):
         """Bridge rule: finish the crossing to the opposite bank, or remove the pointless
         protrusion and restore the river. Never leave a bridge hanging over water.
@@ -289,6 +314,28 @@ class Editor:
                         if t==0: self.grid[y,x]=8; self.required_road[y,x]=True
                         elif t==3 and self.mountain[y,x]: self.grid[y,x]=82; self.required_road[y,x]=True
                     extended.append({'bridge':a['id'],'from':[int(ex),int(ey)],'to':[int(target[1]),int(target[0])],'added':len(path)+len(join)})
+                    done=True; progress=True; break
+                if done: continue
+                # The far bank may be offset from the bridge line: reach it over the water.
+                land_road=np.isin(self.grid,[8,82])
+                for ey,ex in ends:
+                    if any(0<=v<500 and 0<=u<500 and land_road[v,u] for v,u in ((ey-1,ex),(ey+1,ex),(ey,ex-1),(ey,ex+1))): continue
+                    d,_=self._end_tangent(ey,ex,m)
+                    if d is None: continue
+                    reach=self._bridge_reach(ey,ex,d,m)
+                    if not reach: continue
+                    water,land,target=reach
+                    if not water: continue
+                    if any(self.connect_code(y,x) is None for y,x in water): continue
+                    for y,x in water:
+                        self.grid[y,x]=81; self.cross[y,x]=True; self.required_road[y,x]=True
+                    for y,x in land:
+                        t=self.terrain[y,x]
+                        if t==0: self.grid[y,x]=8
+                        elif t==3 and self.mountain[y,x]: self.grid[y,x]=82
+                        else: continue
+                        self.required_road[y,x]=True
+                    extended.append({'bridge':a['id'],'from':[int(ex),int(ey)],'to':[int(target[1]),int(target[0])],'added':len(water)+len(land)})
                     done=True; progress=True; break
                 if done: continue
                 # No opposite bank can be reached: this protrusion leads nowhere.

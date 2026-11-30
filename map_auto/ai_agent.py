@@ -337,43 +337,68 @@ def road_priority(row):
     return (1 if row[8] else 0,1 if row[10] else 0,tier,float(row[3] or 0))
 
 
-def lock_road_density(plan,ctx,measure,target=None,tol=None,steps=8):
+def road_budget(ctx,rows=None,target=None):
+    """How many named corridors the fixed road budget pays for in this catalog."""
+    rows=ctx.get('catalog',{}).get('road',[]) if rows is None else rows
+    area=b.N*b.N
+    t=float(target if target is not None else rp.ROAD_FRACTION_TARGET)
+    est=[max(1.0,20.0*float(r[3] or 0)) for r in rows]   # one-cell tiles per named road
+    if not est: return 0,1.0
+    mean=sum(est)/len(est)
+    return max(1,int(round(area*t/max(1.0,mean)))),mean
+
+
+def lock_road_density(plan,ctx,measure,target=None,tol=None,steps=5):
     """Fixed density rule: the road network of every city and run occupies the same band.
     The model chooses which named roads matter; this pass decides how many are kept, whole
     named roads at a time, until the built and repaired map lands inside the band.
     `measure(plan)` must return (editor,metrics) for a fully built and repaired draft.
     """
     rows={r[0]:r for r in ctx.get('catalog',{}).get('road',[]) if r}
-    lo,hi=rp.density_band(target,tol)
-    plan=copy.deepcopy(plan)
-    steps_log=[]
+    lo,hi=rp.density_band(target,tol); area=b.N*b.N
+    plan=copy.deepcopy(plan); steps_log=[]
+    est={i:max(1.0,20.0*float(rows[i][3] or 0)) for i in rows}
+    # Trim a wildly oversized plan before the first (expensive) build, on length evidence only.
+    sel=[x['id'] for x in plan.get('roads',[]) if x.get('id') in rows]
+    budget,_=road_budget(ctx,list(rows.values()))
+    if est and len(sel)>max(4,2*budget):
+        keep=[i for i in sorted(sel,key=lambda i:road_priority(rows[i]),reverse=True)[:budget]]
+        plan['roads']=[x for x in plan.get('roads',[]) if x.get('id') not in rows or x.get('id') in set(keep)]
+        steps_log.append({'action':'pretrim %d -> %d named roads'%(len(sel),len(keep)),'road_fraction':None})
     editor,metrics=measure(plan)
     for _ in range(max(0,int(steps))):
         frac=float(metrics.get('road_fraction',0.0))
         if lo<=frac<=hi: break
-        current=[x['id'] for x in plan.get('roads',[]) if x.get('id') in rows]
+        ids=[x['id'] for x in plan.get('roads',[]) if x.get('id') in rows]
+        if not ids and frac>hi: break
+        ratio=max(.15,min(2.0,(frac*area)/max(1.0,sum(est[i] for i in ids))))
         if frac>hi:
-            if len(current)<=1: break
-            drop=min(current,key=lambda i:road_priority(rows[i]))
-            plan['roads']=[x for x in plan.get('roads',[]) if x.get('id')!=drop]
-            action='drop '+drop
+            if len(ids)<=1: break
+            need=max(1.0,(frac-hi)*area)/ratio
+            drop=[]; freed=0.0
+            for i in sorted(ids,key=lambda i:road_priority(rows[i])):
+                if len(ids)-len(drop)<=1: break
+                drop.append(i); freed+=est[i]
+                if freed>=need: break
+            gone=set(drop)
+            plan['roads']=[x for x in plan.get('roads',[]) if x.get('id') not in gone]
+            action='drop %d named roads'%len(drop)
         else:
-            have={x.get('id') for x in plan.get('roads',[])}
-            pool=[i for i in rows if i not in have]
+            have=set(ids); pool=[i for i in rows if i not in have]
             if not pool: break
-            deficit=max(1.0,(lo-frac)*b.N*b.N)
-            # 20 one-cell tiles per kilometre of real named road, after thinning.
-            add=[]; total=0.0
+            need=max(1.0,(lo-frac)*area)/ratio
+            add=[]; got=0.0
             for i in sorted(pool,key=lambda i:road_priority(rows[i]),reverse=True):
-                if add and total>=deficit*.9: break
-                add.append(i); total+=max(1.0,float(rows[i][3] or 0)*20)
+                add.append(i); got+=est[i]
+                if got>=need: break
             for i in add: plan['roads'].append({'id':i,'width':1})
-            action='add '+','.join(add)
+            action='add %d named roads'%len(add)
         editor,metrics=measure(plan)
         steps_log.append({'action':action,'road_fraction':round(float(metrics.get('road_fraction',0)),5)})
     frac=round(float(metrics.get('road_fraction',0)),5)
     info={'target':float(target if target is not None else rp.ROAD_FRACTION_TARGET),'band':[lo,hi],'road_fraction':frac,
-          'in_band':bool(lo<=frac<=hi),'selected_roads':len(plan.get('roads',[])),'steps':steps_log}
+          'in_band':bool(lo<=frac<=hi),'selected_roads':len(plan.get('roads',[])),'roads':[x['id'] for x in plan.get('roads',[])],
+          'steps':steps_log}
     plan['density_lock']=info
     print('DENSITY',json.dumps(info,ensure_ascii=False),flush=True)
     return editor,plan,metrics,info
@@ -604,7 +629,8 @@ def plan_city(ctx,raw,folder,fixed_airports=None):
     for kind,field,schema in specs:
         evidence={**base,'catalog':ctx['catalog'][kind]}
         evidence.pop('airports',None)
-        guidance=('Prefer only named principal transport corridors; omit redundant parallel routes and minor arterials. Use width 1 everywhere: the map draws one cell per road and paired carriageways share a single centre line. Road density is fixed at 4.0% of the map (3.75–4.25%) for every city and every run; the number of kept named roads is trimmed or extended deterministically to that band, so pick the roads that matter rather than counting them. Preserve every real bridge route and road that links an airport or port.' if kind=='road' else 'Keep real iconic river banks; use narrow for secondary tributaries with mapped centerlines when actual banks would make them disproportionately wide. Omit minor streams and isolated artifacts.')
+        budget,_=road_budget(ctx)
+        guidance=('Prefer only named principal transport corridors; omit redundant parallel routes and minor arterials. Use width 1 everywhere: the map draws one cell per road and paired carriageways share a single centre line. Road density is fixed at 4.0% of the map (3.75–4.25%) for every city and every run: for this catalog that is about '+str(budget)+' named corridors, and the surplus is trimmed deterministically to the band. Selecting every road does not make a better map. Preserve every real bridge route and road that links an airport or port.' if kind=='road' else 'Keep real iconic river banks; use narrow for secondary tributaries with mapped centerlines when actual banks would make them disproportionately wide. Omit minor streams and isolated artifacts.')
         result=call(RULES+'\nSelect only '+kind+' features from supplied catalog; use research and geometry, not fixed city rules. '+guidance+' Return JSON '+schema+'\n'+packed(evidence),images=[raw],stage='plan_'+kind,max_tokens=4096)
         if not isinstance(result.get(field),list): raise GeminiError('plan_'+kind,'missing '+field+' list')
         results[field]=result[field]; reasons.append(str(result.get('reason','')))
