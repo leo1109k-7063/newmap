@@ -5,27 +5,25 @@
       "code": "SEO",
       "name": "서울",
       "status": "REVIEW_REQUIRED",
-      "round": 2,
+      "round": 1,
       "road_components": 1,
       "river_components": 3,
-      "road_fraction": 0.041256,
+      "road_fraction": 0.04124,
       "errors": [
-        "선택 도로 주요 구간 누락: 12",
         "양안 미연결 교량: 1",
-        "허용되지 않은 막다른 도로 끝: 1"
+        "허용되지 않은 막다른 도로 끝: 3"
       ],
       "issues": [
-        "선택 도로 주요 구간 누락: 12",
         "양안 미연결 교량: 1",
-        "허용되지 않은 막다른 도로 끝: 1"
+        "허용되지 않은 막다른 도로 끝: 3"
       ],
       "center": [
         37.5666791,
         126.9782914
       ],
-      "map_sha256": "666ee28dea5745ac56e73e208935e1bf60dc611808e87d7210899890c7310570",
-      "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46380918601",
-      "updated": "2026-11-30T08:24:59Z",
+      "map_sha256": "3e0486fe02ec47141020f08d1b74574964e07c35b6968270eb5dc829b3477bea",
+      "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46382017476",
+      "updated": "2026-11-30T08:31:40Z",
       "approved_available": true,
       "reference": true
     }
@@ -34,10 +32,10 @@
     "version": "2.2.2",
     "city": "SEO",
     "stage": "review_required",
-    "round": 2,
+    "round": 1,
     "max_rounds": 10,
-    "updated": "2026-11-30T08:24:53Z",
-    "url": "https://github.com/leo1109k-7063/newmap/actions/runs/46380918601",
+    "updated": "2026-11-30T08:31:33Z",
+    "url": "https://github.com/leo1109k-7063/newmap/actions/runs/46382017476",
     "workflow_result": "failure"
   }
 }
