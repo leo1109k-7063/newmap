@@ -8,22 +8,24 @@
       "round": 1,
       "road_components": 1,
       "river_components": 3,
-      "road_fraction": 0.04124,
+      "road_fraction": 0.041036,
       "errors": [
+        "근거 없는 교량",
         "양안 미연결 교량: 1",
-        "허용되지 않은 막다른 도로 끝: 3"
+        "허용되지 않은 막다른 도로 끝: 2"
       ],
       "issues": [
+        "근거 없는 교량",
         "양안 미연결 교량: 1",
-        "허용되지 않은 막다른 도로 끝: 3"
+        "허용되지 않은 막다른 도로 끝: 2"
       ],
       "center": [
         37.5666791,
         126.9782914
       ],
-      "map_sha256": "3e0486fe02ec47141020f08d1b74574964e07c35b6968270eb5dc829b3477bea",
-      "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46382017476",
-      "updated": "2026-11-30T08:31:40Z",
+      "map_sha256": "63171826379c4d99f3b3e5ba2bb4a338fa1d9813e734b1e3651b76cfed727566",
+      "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46382721358",
+      "updated": "2026-11-30T08:37:25Z",
       "approved_available": true,
       "reference": true
     }
@@ -34,8 +36,8 @@
     "stage": "review_required",
     "round": 1,
     "max_rounds": 10,
-    "updated": "2026-11-30T08:31:33Z",
-    "url": "https://github.com/leo1109k-7063/newmap/actions/runs/46382017476",
+    "updated": "2026-11-30T08:37:22Z",
+    "url": "https://github.com/leo1109k-7063/newmap/actions/runs/46382721358",
     "workflow_result": "failure"
   }
 }
