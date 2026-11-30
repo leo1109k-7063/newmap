@@ -12,6 +12,21 @@ def roads(g): return np.isin(g,ROAD_CODES)
 def water(g): return np.isin(g,[2,81])
 def near(m,n=1): return nd.binary_dilation(m,structure=b.CROSS,iterations=n) if n else m.copy()
 
+def four_connect(seq):
+    """Keep an eight-neighbour cell sequence (a rounded ray) walkable with four neighbours.
+    A diagonal step gets the one orthogonal cell that keeps the line where it was drawn."""
+    out=[]
+    for c in seq:
+        if not out:
+            out.append(c); continue
+        py,px=out[-1]; cy,cx=c
+        if (py,px)==(cy,cx): continue
+        while (py,px)!=(cy,cx):
+            if abs(cy-py)>=abs(cx-px): py+=1 if cy>py else -1
+            else: px+=1 if cx>px else -1
+            out.append((py,px))
+    return out
+
 def shortest(start,goal,allowed,preferred,max_new=8,limit=400,pad=40):
     """Bounded 4-neighbor path, minimizing invented cells first. No arbitrary water crossing.
     `preferred` cells are real mapped road evidence and cost nothing; only cells outside it
@@ -454,6 +469,133 @@ class Editor:
             spent+=int(changed); links.append({'from':[int(ex),int(ey)],'to':[int(tx),int(ty)],'tiles':int(changed)})
         if links: self.log.append({'op':'close_short_gaps','links':links,'closed':len(links),'tiles':int(spent),'remaining_open_ends':len(self.open_ends())})
         return links
+    def degree(self,y,x,road=None):
+        """How many four-neighbour road cells touch this cell."""
+        road=roads(self.grid) if road is None else road
+        h,w=road.shape
+        return sum(1 for dy,dx in ((-1,0),(1,0),(0,-1),(0,1))
+                   if 0<=y+dy<h and 0<=x+dx<w and road[y+dy,x+dx])
+    def road_run(self,ey,ex,max_len=600):
+        """The run of road that a dead end belongs to: from that end back to the nearest junction
+        (a cell with three or more road neighbours) or to the run's other end. chain[0] is the
+        end cell, so len(chain) is the run's current length L."""
+        road=roads(self.grid); h,w=road.shape
+        chain=[(ey,ex)]; prev=None; cur=(ey,ex)
+        while len(chain)<max_len:
+            ns=[(cur[0]+dy,cur[1]+dx) for dy,dx in ((-1,0),(1,0),(0,-1),(0,1))
+                if 0<=cur[0]+dy<h and 0<=cur[1]+dx<w and road[cur[0]+dy,cur[1]+dx] and (cur[0]+dy,cur[1]+dx)!=prev]
+            if len(ns)!=1: return chain,bool(len(ns)>=2)
+            prev,cur=cur,ns[0]; chain.append(cur)
+        return chain,False
+    def end_extension(self,ey,ex,max_fraction=0.5,min_length=4,window=20,max_extension=48,angles=(0,-4,4,-8,8)):
+        """What one open end would do under the L/2 rule, without changing the map.
+
+        Returns a dict: `cells` are the tiles to paint up to `hit` (the road cell it meets),
+        `run_length` is L, `limit` is floor(L/2), and `reason` says why an end stays open.
+        The run's overall heading is tried first, then the nearest heading inside the small
+        allowed angle range (degrees), so a road need not be exactly on the leading line.
+        """
+        h,w=self.grid.shape; road=roads(self.grid)
+        out={'from':[int(ex),int(ey)],'cells':[],'hit':None,'run_length':0,'limit':0,'reason':None,'angle':0}
+        if not road[ey,ex] or self.degree(ey,ex,road)!=1:
+            out['reason']='not an open end'; return out
+        # A map-border exit or a road touching an airport, port or pier stays as it is.
+        if self.facility[ey,ex] or near(self.facility)[ey,ex]:
+            out['reason']='border or facility'; return out
+        chain,junction=self.road_run(ey,ex)
+        length=len(chain); out['run_length']=int(length); out['junction']=bool(junction)
+        if length<min_length:
+            out['reason']='run too short'; return out
+        ref=chain[min(length-1,int(window))]
+        # Overall heading of the whole run: the chord from the far end of the window to the end cell.
+        v=np.array([ey-ref[0],ex-ref[1]],float); n=float(np.linalg.norm(v))
+        if n<1:
+            out['reason']='no heading'; return out
+        base=v/n
+        limit=int(min(int(max_extension),math.floor(length*float(max_fraction))))
+        out['limit']=int(limit)
+        if limit<1:
+            out['reason']='no room in half the run'; return out
+        geo=self.road_geodesic([(ey,ex)]); own=set(chain)
+        worst='no road within half the run'
+        for deg in angles:
+            a=math.radians(float(deg))
+            d=np.array([base[0]*math.cos(a)-base[1]*math.sin(a),base[0]*math.sin(a)+base[1]*math.cos(a)])
+            ray=four_connect([(int(round(ey+d[0]*k)),int(round(ex+d[1]*k))) for k in range(1,limit+1)])
+            seg=[]
+            for cy,cx in ray:
+                if not (0<=cy<h and 0<=cx<w):
+                    worst='map border'; break
+                if road[cy,cx]:
+                    # A ray that comes back onto its own run is a hairpin, not a continuation.
+                    if (cy,cx) in own or (geo[cy,cx]>=0 and geo[cy,cx]<=length+2):
+                        worst='own run loops back'; break
+                    if seg: out.update({'hit':[int(cx),int(cy)],'cells':seg,'angle':int(deg),'reason':None}); return out
+                    worst='already beside a road'; break
+                if self.facility[cy,cx]:
+                    worst='facility in the way'; break
+                if self.terrain[cy,cx] not in (0,2,3):
+                    worst='sea or unusable terrain'; break
+                seg.append((cy,cx))
+        out['reason']=worst
+        return out
+    def extend_ends(self,max_fraction=0.5,min_length=4,window=20,max_extension=48,budget=None,angles=(0,-4,4,-8,8)):
+        """Look at the overall direction the road was travelling, not the last one or two cells.
+
+        For every interior dead end, take the run it belongs to (back to its nearest junction or
+        its other end), measure that run's length L, and continue the road along the run's own
+        overall heading for at most floor(L/2) cells. If that ray meets another road tile
+        (8/81/82) first, the road is drawn up to that meeting point and joined there; if it meets
+        nothing inside L/2, or a map border, a facility, the sea, or its own run looping back, the
+        end is left open. Terrain decides the tile: plain 0 -> 8, mountain 3 -> 82 tunnel, river 2
+        -> 81 bridge, and a bridge is only built when the ray reaches a road on the far bank inside
+        the same limit (a deck is never left standing in the water). The total stays inside the
+        fixed density band's remaining room, so this rule cannot push a map over 4.25%.
+        """
+        hi=rp.density_band()[1]
+        headroom=max(0,int(hi*self.grid.size-roads(self.grid).sum()))
+        cap=max(48,int(roads(self.grid).sum()*0.02)) if budget is None else max(0,int(budget))
+        budget=max(0,min(cap,headroom))
+        spent=0; done=[]; rejected=[]; skipped=[]
+        for ey,ex in self.open_ends():
+            r=self.end_extension(ey,ex,max_fraction,min_length,window,max_extension,angles)
+            if r['hit'] is None or not r['cells']:
+                if r['reason'] not in (None,'not an open end'): skipped.append({'from':r['from'],'reason':r['reason']})
+                continue
+            seg=r['cells']; hit=(r['hit'][1],r['hit'][0]); length=r['run_length']
+            # The joined cell must be a road on land: a bridge ends at the far bank, not in water.
+            if self.terrain[hit] not in (0,3):
+                skipped.append({'from':r['from'],'reason':'far bank is water'}); continue
+            if spent+len(seg)>budget:
+                skipped.append({'from':r['from'],'reason':'density budget'}); continue
+            codes=[]; bridge=0; tunnel=0
+            for cy,cx in seg:
+                t=self.terrain[cy,cx]
+                if t==3: code=82; tunnel+=1
+                elif t==2 or self.grid[cy,cx] in (2,81): code=81; bridge+=1
+                else: code=8
+                codes.append((cy,cx,code))
+            keep=(self.grid.copy(),self.cross.copy()) if bridge else None
+            half_before=sum(1 for a in self.bridge_audit() if not a['two_bank']) if bridge else 0
+            changed=0
+            for cy,cx,code in codes:
+                if code==81: self.cross[cy,cx]=True
+                if self.grid[cy,cx]!=code: self.grid[cy,cx]=code; changed+=1
+            if not changed: continue
+            if bridge and sum(1 for a in self.bridge_audit() if not a['two_bank'])>half_before:
+                # A deck that only touches one bank (often because it merges into an existing
+                # bridge) is never left behind: undo this extension and keep the end open.
+                self.grid[:,:]=keep[0]; self.cross[:,:]=keep[1]
+                rejected.append({'from':r['from'],'reason':'bridge would not reach both banks'})
+                continue
+            spent+=int(changed)
+            done.append({'from':r['from'],'to':r['hit'],'run_length':int(length),'limit':int(r['limit']),'angle':int(r.get('angle',0)),
+                         'tiles':int(changed),'bridge_tiles':int(bridge),'tunnel_tiles':int(tunnel)})
+        if done or rejected or skipped:
+            self.log.append({'op':'extend_ends','links':done,'rejected':rejected,'not_extended':skipped,
+                             'extended':len(done),'tiles':int(spent),'budget':int(budget),
+                             'max_fraction':float(max_fraction),'remaining_open_ends':len(self.open_ends())})
+        return done
     def trim_short_stubs(self,max_length=2,respect_source=True):
         """Remove a short protrusion that only exists because carriageways were merged.
         Real mapped road ends stay untouched unless `respect_source` is off (after thinning,
@@ -701,10 +843,16 @@ class Editor:
         # A network can be one component and still show roads that stop just short of the
         # road they run into, or meet it only corner-to-corner. Close those where the real
         # mapped road already continues, then close very short gaps on plain dry land.
+        # First, though: a run that ends in open ground carries on in its own overall heading
+        # for at most half its own length and joins the first road it meets (L/2 rule).
+        self.extend_ends()
         self.link_diagonal_touches(); self.close_open_ends(); self.close_open_ends(max_span=6)
         self.close_short_gaps(); self.trim_short_stubs(3,respect_source=False)
         # Every bridge must reach the opposite bank; the passes above can expose or cut one.
         self.fix_bridges()
+        # A bridge removed for not reaching the far bank can leave a run that now runs on in
+        # its heading, so the L/2 rule gets the last word before the map is measured.
+        self.extend_ends()
         # A joined gap or a finished bridge can enclose a new one-cell pocket, and clearing a
         # ring can expose a short end: settle both rules before the map is measured.
         for _ in range(2):
@@ -725,12 +873,13 @@ class Editor:
         before=self.grid.copy()
         self._local(action)
         # A command that changes nothing must not be repeated forever instead of fixing the map.
-        if np.array_equal(self.grid,before) and op in ('connect_roads','connect_component','connect_rivers','facility_access','draw_road','draw_river','trim_spur','close_ends','short_gaps','merge_lanes','simplify_loops','fix_bridges'):
+        if np.array_equal(self.grid,before) and op in ('connect_roads','connect_component','connect_rivers','facility_access','draw_road','draw_river','trim_spur','close_ends','extend_ends','short_gaps','merge_lanes','simplify_loops','fix_bridges'):
             raise ValueError('action produced no tile change')
     def _local(self,action):
         op=action.get('op')
         if op=='connect_roads': self.network_fix(action.get('max_gap',8)); return
         if op=='close_ends': self.link_diagonal_touches(); self.close_open_ends(action.get('max_span',8)); return
+        if op=='extend_ends': self.extend_ends(float(action.get('max_fraction',0.5)),int(action.get('min_length',4))); return
         if op=='short_gaps': self.close_short_gaps(action.get('max_gap',6)); return
         if op=='merge_lanes': self.merge_parallel_lanes(); return
         if op=='simplify_loops': self.simplify_loops(); return
@@ -855,6 +1004,11 @@ class Editor:
         duplicate=int(rp.lane_cells_from_runs(lane_runs,r.shape).sum())
         loops=len(rp.enclosed_loops(r,40))
         short_gaps=self.short_gap_ends(6)
+        ext=[x for x in self.log if x.get('op')=='extend_ends']
+        extended={'events':len(ext),'links':sum(len(x['links']) for x in ext),'tiles':sum(int(x['tiles']) for x in ext),
+                  'bridge_tiles':sum(int(l.get('bridge_tiles',0)) for x in ext for l in x['links']),
+                  'tunnel_tiles':sum(int(l.get('tunnel_tiles',0)) for x in ext for l in x['links']),
+                  'longest_run':max([int(l['run_length']) for x in ext for l in x['links']] or [0])}
         frac=float(r.mean()); lo,hi=rp.density_band()
         density={'road_fraction':round(frac,5),'target':rp.ROAD_FRACTION_TARGET,'band':[lo,hi],'in_band':bool(lo<=frac<=hi),
                  'road_tiles':int(r.sum()),'target_tiles':rp.density_target(),'surplus_tiles':int(max(0,r.sum()-hi*r.size))}
@@ -868,4 +1022,4 @@ class Editor:
         return {'errors':errors,'road_components':int(rn),'river_components':int(wn),'river_gaps':river_gaps,'route_gaps':route_gaps,'facility_access_missing':access,'road_fraction':float(r.mean()),'open_road_ends':len(self.open_ends()),'counts':{str(int(k)):int(v) for k,v in zip(*np.unique(g,return_counts=True))},'road_regions':regions(rl,rs),'river_regions':regions(wl,ws),'independent_source_systems':int(len(np.unique(self.source_labels[w]))-int((self.source_labels[w]==0).any())),
                 'density':density,'bridges':{'components':len(bridges),'two_bank':len(bridges)-len(half),'half_connected':len(half),'cells':int((g==81).sum()),'unresolved':[a['bbox'] for a in half]},
                 'parallel':{'runs':len(lane_runs),'duplicate_cells':duplicate},'small_loops':loops,
-                'short_gap_ends':short_gaps,'open_ends':len(self.open_ends())}
+                'short_gap_ends':short_gaps,'open_ends':len(self.open_ends()),'extend_ends':extended}
