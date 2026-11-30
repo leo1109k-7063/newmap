@@ -260,12 +260,15 @@ class Editor:
             touch=nd.binary_dilation(m,structure=b.CROSS)&land_road
             ty,tx=np.where(touch); contacts=[(float(y),float(x)) for y,x in zip(ty,tx)]
             two_bank=False
+            # A one-cell deck is a crossing at a corner of a narrow diagonal river: its two
+            # banks can sit at right angles, so the angle test is relaxed for that deck.
+            limit=-0.2 if int(m.sum())>1 else 0.0
             for a in range(len(contacts)):
                 if two_bank: break
                 for z in range(a+1,len(contacts)):
                     v1=np.array([contacts[a][1]-cx,contacts[a][0]-cy]); v2=np.array([contacts[z][1]-cx,contacts[z][0]-cy])
                     n1=np.linalg.norm(v1); n2=np.linalg.norm(v2)
-                    if n1 and n2 and float(v1@v2)/(n1*n2)<=-0.2: two_bank=True; break
+                    if n1 and n2 and float(v1@v2)/(n1*n2)<=limit: two_bank=True; break
             out.append({'id':int(i),'cells':int(m.sum()),'contacts':len(contacts),'two_bank':bool(two_bank),
                         'bbox':[int(xs.min()),int(ys.min()),int(xs.max()),int(ys.max())]})
         return out
@@ -525,30 +528,38 @@ class Editor:
                 skipped.append({'from':[int(ex),int(ey)],'reason':'facility access'}); continue
             if any(self.grid[y,x] not in (8,81,82) for y,x in cells):
                 skipped.append({'from':[int(ex),int(ey)],'reason':'not a plain road run'}); continue
-            # A branch can carry a whole bridge deck. Cutting the road but not the deck would
-            # leave a deck reaching one bank, so the deck goes with the branch; if that would
-            # disconnect a road on the far bank, the cut is rolled back below.
-            deck_extra=[]
-            if any(self.grid[y,x]==81 for y,x in cells):
-                deck=nd.label(self.grid==81,structure=np.ones((3,3),bool))[0]
-                branch=set(cells); deck_extra=[]
-                for i in {int(deck[y,x]) for y,x in cells if self.grid[y,x]==81}:
-                    deck_extra.extend(c for c in zip(*np.where(deck==i)) if c not in branch)
-                cells=cells+deck_extra
-            if spent+len(cells)>cap:
-                skipped.append({'from':[int(ex),int(ey)],'reason':'density floor'}); continue
             before=int(components(roads(self.grid))[1])
             half_before=sum(1 for a in self.bridge_audit() if not a['two_bank'])
-            saved=[(int(y),int(x),int(self.grid[y,x]),bool(self.required_road[y,x]),bool(self.cross[y,x])) for y,x in cells]
-            for y,x,_,_,_ in saved:
-                self.grid[y,x]=self.terrain[y,x]; self.required_road[y,x]=False
-                self.pruned[y,x]=True
-                if self.cross[y,x]: self.cross[y,x]=False
-            # Cutting a branch must neither split the network nor leave a bridge deck that
-            # reaches only one bank; either way the branch stays and the report says why.
-            if int(components(roads(self.grid))[1])>before or sum(1 for a in self.bridge_audit() if not a['two_bank'])>half_before:
+            accepted=None; saved=None
+            # Cut the branch. If that leaves a bridge deck reaching one bank only, take the
+            # whole deck with it and look again; a deck that carries a road on the far bank
+            # then splits the network and the whole cut is rolled back.
+            for _ in range(3):
+                if spent+len(cells)>cap:
+                    skipped.append({'from':[int(ex),int(ey)],'reason':'density floor'}); accepted=False; break
+                saved=[(int(y),int(x),int(self.grid[y,x]),bool(self.required_road[y,x]),bool(self.cross[y,x])) for y,x in cells]
+                for y,x,_,_,_ in saved:
+                    self.grid[y,x]=self.terrain[y,x]; self.required_road[y,x]=False
+                    self.pruned[y,x]=True
+                    if self.cross[y,x]: self.cross[y,x]=False
+                split=int(components(roads(self.grid))[1])>before
+                half=sum(1 for a in self.bridge_audit() if not a['two_bank'])>half_before
+                if not split and not half:
+                    accepted=True; break
                 for y,x,v,q,k in saved:
                     self.grid[y,x]=v; self.required_road[y,x]=q; self.pruned[y,x]=False; self.cross[y,x]=k
+                if split: accepted=False; break
+                deck=nd.label(self.grid==81,structure=np.ones((3,3),bool))[0]
+                near_cut=set()
+                for y,x in cells:
+                    for dy in (-1,0,1):
+                        for dx in (-1,0,1):
+                            v,u=y+dy,x+dx
+                            if 0<=v<self.grid.shape[0] and 0<=u<self.grid.shape[1] and deck[v,u]: near_cut.add(int(deck[v,u]))
+                extra=[c for i in near_cut for c in zip(*np.where(deck==i)) if c not in set(cells)]
+                if not extra: accepted=False; break
+                cells=cells+extra
+            if accepted is not True:
                 skipped.append({'from':[int(ex),int(ey)],'reason':'would split the network or a bridge'}); continue
             spent+=len(cells)
             removed.append({'from':[int(ex),int(ey)],'junction':[int(chain[-1][1]),int(chain[-1][0])],'tiles':len(cells)})
