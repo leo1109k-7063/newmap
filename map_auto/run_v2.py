@@ -110,11 +110,9 @@ def run_city(city,out,rounds=10):
         if lock:
             def measure(q):
                 ed=build_editor(q,lock=False); ed.auto(); m=ed.metrics()
-                # Cells cut back by the dead-end rule are not free room for more named roads:
-                # the lock keeps the plan the same as before the cut, so cleaning a branch does
-                # not pull twelve new roads onto the map. The real fraction stays in the report.
-                m['road_fraction_after_prune']=m['road_fraction']
-                m['road_fraction']=(float(roads(ed.grid).sum())+int(ed.pruned.sum()))/ed.grid.size
+                # The density band is measured on the repaired map (after the dead-end cut),
+                # so pruning a branch is compensated by the named-road budget the lock keeps:
+                # every run still lands inside the same fixed band.
                 return ed,m
             previous=(p.get('density_lock') or {}).get('roads')
             if isinstance(previous,list) and previous==[x['id'] for x in p.get('roads',[])]:

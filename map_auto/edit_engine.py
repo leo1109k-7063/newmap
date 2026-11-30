@@ -1078,6 +1078,15 @@ class Editor:
         # gets the next word, and any end a removed deck leaves is settled once more.
         self.fix_bridges(); self.prune_dead_ends(); self.protect_facilities()
         if len(self.unallowed_open_ends())>0: self.prune_dead_ends()
+        # The fixed band has a floor too: when the cut took the map under it, the road that
+        # can still reach another road is extended inside the band's room (it only joins to
+        # existing roads, so it cannot create a new open end).
+        lo=rp.density_band()[0]
+        if float(roads(self.grid).mean())<lo:
+            need=int(lo*self.grid.size-roads(self.grid).sum())
+            if need>0:
+                self.extend_ends(budget=max(48,need)); self.close_short_gaps(budget=max(24,need//2))
+                self.link_diagonal_touches(); self.fix_bridges()
         # The 'not connected' note belongs to the pre-repair draft; a fragment dropped since then
         # must not leave it behind in an approved report.
         if components(roads(self.grid))[1]<=1:
