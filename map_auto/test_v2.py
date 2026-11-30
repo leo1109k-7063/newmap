@@ -61,16 +61,17 @@ class EditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             out=Path(d);folder=out/'TEST-ai';folder.mkdir();f=b.Frame(37.5,126.9,25);f.v2=True;f.relocatable_facilities={}
             ctx={'catalog':{'road':[],'river':[]},'center_policy':{}};plan={'roads':[],'rivers':[],'airports':[]};center={'omitted':[],'accepted_landmarks':[],'accepted_facilities':[],'original_center':[37.5,126.9],'final_center':[37.5,126.9],'shift_km':0,'main_river_guards':[]}
-            g=base();g[100,10:200]=8;g[101:105,80]=8;source=g==8;source[101:105,80]=False
+            g=base();g[100,10:200]=8
+            source=g==8;source[100,200]=True
             def fake_build(frame,*a):
-                frame.facility_unresolved=[];frame.airport_details=[];frame.facility_relocations=[];frame.network_stats={'roads':{},'rivers':{}};frame.road_source=source;frame.road_candidate_corridor=g==8
+                frame.facility_unresolved=[];frame.airport_details=[];frame.facility_relocations=[];frame.network_stats={'roads':{},'rivers':{}};frame.road_source=source;frame.road_candidate_corridor=source
                 return g.copy(),[],0,[],[],base()
             raw=v.ai.png(base());prep=(f,center,{}, {},[],np.zeros((500,500)),raw,ctx,plan,None,folder)
             reject={'approved':False,'quality':50,'issues':['spur'],'actions':[{'op':'draw_road','points':[[0,0],[499,499]]}]}
-            fix={'approved':False,'quality':50,'issues':['spur'],'actions':[{'op':'trim_spur','point':[80,104]}]}
+            fix={'approved':False,'quality':50,'issues':['one mapped cell missing'],'actions':[{'op':'draw_road','points':[[199,100],[200,100]]}]}
             review={'approved':True,'quality':90,'issues':[],'actions':[]};audit={'approved':True,'quality':90,'issues':[]}
             with patch.object(v,'prepare_city',return_value=prep),patch.object(v.b,'build',side_effect=fake_build),patch.object(v.ai,'call',side_effect=[reject,fix,{'prefer_candidate':True},review,audit]): self.assertTrue(v.run_city({'code':'TEST','name':'Test'},out,2))
-            data=json.loads((out/'TEST.json').read_text());history=json.loads((folder/'history.json').read_text());self.assertEqual(data['status'],'AI_APPROVED');self.assertEqual(data['round'],2);self.assertFalse(history[0]['transaction']['accepted']);self.assertTrue(history[1]['transaction']['accepted']);self.assertEqual(data['metrics']['counts']['8'],190)
+            data=json.loads((out/'TEST.json').read_text());history=json.loads((folder/'history.json').read_text());self.assertEqual(data['status'],'AI_APPROVED');self.assertEqual(data['round'],2);self.assertFalse(history[0]['transaction']['accepted']);self.assertTrue(history[1]['transaction']['accepted']);self.assertEqual(data['metrics']['counts']['8'],191)
     def test_move_airport_guard(self):
         g=base();g[100:116,5:45]=6;f=b.Frame(37.5,126.9,25);f.airport_relocation_names={'A'};e=Editor(g,base(),f,[[5,100,40,16]]);e.frame=f
         rec=b.relocation_record(f,'A','airport',Point(-20,108),Point(25,108));rec.update({'rectangle':[5,100,40,16],'relocated':True});e.details={'airport_details':[rec],'facility_relocations':[rec.copy()]}

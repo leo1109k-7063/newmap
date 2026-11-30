@@ -74,6 +74,7 @@ class Editor:
         self.cross=getattr(frame,'road_allowed_crossings',grid==81).copy()|(grid==81)
         self.mountain=getattr(frame,'road_allowed_mountains',grid==82).copy()|(grid==82)
         self.facility=np.isin(grid,[5,51,6]); self.facility_grid=grid.copy()
+        self.pruned=np.zeros(grid.shape,bool)  # road cells cut back on purpose by prune_dead_ends()
         self.required_road=roads(grid).copy()  # never erase selected raster route via local commands
         self.required_water=water(grid).copy()
         # Real mapped roads of every drivable class are the connection evidence.
@@ -86,7 +87,7 @@ class Editor:
         self.source_water=nd.binary_closing(self.source_water,structure=b.CROSS,iterations=1)|self.source_water
         self.source_labels=components(self.source_water)[0]
     def clone(self):
-        z=copy.copy(self); z.grid=self.grid.copy(); z.required_road=self.required_road.copy(); z.facility=self.facility.copy(); z.facility_grid=self.facility_grid.copy(); z.airports=copy.deepcopy(self.airports); z.details=copy.deepcopy(getattr(self,"details",{})); z.log=copy.deepcopy(self.log); return z
+        z=copy.copy(self); z.grid=self.grid.copy(); z.required_road=self.required_road.copy(); z.facility=self.facility.copy(); z.facility_grid=self.facility_grid.copy(); z.airports=copy.deepcopy(self.airports); z.details=copy.deepcopy(getattr(self,"details",{})); z.log=copy.deepcopy(self.log); z.pruned=self.pruned.copy(); return z
     def allowed_road(self):
         return ~self.facility & ((self.terrain==0)|self.cross|self.mountain)
     def paint_road(self,path):
@@ -164,6 +165,19 @@ class Editor:
         if not r.any(): return []
         deg=nd.convolve(r.astype(np.uint8),b.CROSS.astype(np.uint8),mode='constant')-r
         return [(int(y),int(x)) for y,x in zip(*np.where(r&(deg==1))) if 0<y<h-1 and 0<x<w-1]
+    def facility_touch(self):
+        """Cells in the one-cell ring around every airport, port and pier."""
+        return near(self.facility) if self.facility.any() else np.zeros_like(self.facility)
+    def open_end_allowed(self,y,x,ring=None):
+        """An end that rule 1 accepts: a frame exit, or a road that stops against an
+        airport, port or pier boundary. `open_ends()` already drops frame exits."""
+        ring=self.facility_touch() if ring is None else ring
+        return bool(ring[y,x])
+    def unallowed_open_ends(self,ring=None):
+        """Open ends that rule 1 forbids: a road that stops in open ground with nothing
+        (no junction, border or facility) at the end of it."""
+        ring=self.facility_touch() if ring is None else ring
+        return [(y,x) for y,x in self.open_ends() if not ring[y,x]]
     def _end_tangent(self,y,x,road,steps=5):
         """Direction the road was heading when it stopped."""
         h,w=road.shape; prev=None; cur=(y,x); chain=[cur]
@@ -469,6 +483,178 @@ class Editor:
             spent+=int(changed); links.append({'from':[int(ex),int(ey)],'to':[int(tx),int(ty)],'tiles':int(changed)})
         if links: self.log.append({'op':'close_short_gaps','links':links,'closed':len(links),'tiles':int(spent),'remaining_open_ends':len(self.open_ends())})
         return links
+    def protect_facilities(self):
+        """A facility tile is never a road tile. Every painting pass already excludes
+        airport, port and pier cells; this is the last-line restore if one ever slips
+        through, followed by a repair of that facility's road access."""
+        if not self.facility.any(): return 0
+        bad=roads(self.grid)&self.facility
+        if not bad.any(): return 0
+        self.grid[bad]=self.facility_grid[bad]
+        self.required_road[bad]=False
+        self.log.append({'op':'protect_facilities','restored':int(bad.sum())})
+        self.facility_fix()
+        return int(bad.sum())
+    def prune_dead_ends(self,max_tiles=None,min_length=1):
+        """Rule 1, last word: every road ends at a junction, a frame exit, or an airport,
+        port or pier boundary. Ends left in open ground after the joining passes are cut
+        back to the first junction they came from, so no branch dangles in a field.
+        A branch that serves a facility, carries a bridge, or would drop the fixed density
+        band below its floor is left for the report instead of being cut.
+        """
+        lo=rp.density_band()[0]; size=self.grid.size
+        current=int(roads(self.grid).sum()); floor=math.ceil(lo*size)
+        room=max(0,current-floor) if current>floor else current
+        cap=room if max_tiles is None else max(0,min(room,int(max_tiles)))
+        ring=self.facility_touch(); road=roads(self.grid)
+        removed=[]; skipped=[]; spent=0
+        for ey,ex in self.unallowed_open_ends(ring):
+            if spent>=cap:
+                skipped.append({'from':[int(ex),int(ey)],'reason':'density floor'}); continue
+            if not road[ey,ex] or self.degree(ey,ex,road)!=1: continue
+            chain,junction=self.road_run(ey,ex)
+            if not junction:
+                # The whole component is one open-ended line: there is no junction to cut
+                # back to, and deleting a road that is the network cannot be the repair.
+                skipped.append({'from':[int(ex),int(ey)],'reason':'no junction to cut back to'}); continue
+            cells=chain[:-1]
+            if len(cells)<min_length:
+                continue
+            if any(ring[y,x] for y,x in cells):
+                skipped.append({'from':[int(ex),int(ey)],'reason':'facility access'}); continue
+            if any(self.grid[y,x]==81 for y,x in cells):
+                # A bridge inside the branch goes with it, but only when the whole deck is in
+                # this branch: half a deck left over the water would be a new defect.
+                deck=nd.label(self.grid==81,structure=np.ones((3,3),bool))[0]
+                labels={int(deck[y,x]) for y,x in cells if self.grid[y,x]==81}
+                branch=set(cells)
+                if any(set(zip(*np.where(deck==i)))-branch for i in labels):
+                    skipped.append({'from':[int(ex),int(ey)],'reason':'bridge deck continues'}); continue
+            if any(self.grid[y,x] not in (8,81,82) for y,x in cells):
+                skipped.append({'from':[int(ex),int(ey)],'reason':'not a plain road run'}); continue
+            if spent+len(cells)>cap:
+                skipped.append({'from':[int(ex),int(ey)],'reason':'density floor'}); continue
+            before=int(components(roads(self.grid))[1])
+            saved=[(int(y),int(x),int(self.grid[y,x]),bool(self.required_road[y,x])) for y,x in cells]
+            for y,x,_,_ in saved:
+                self.grid[y,x]=self.terrain[y,x]; self.required_road[y,x]=False
+                self.pruned[y,x]=True
+            if int(components(roads(self.grid))[1])>before:
+                for y,x,v,q in saved:
+                    self.grid[y,x]=v; self.required_road[y,x]=q; self.pruned[y,x]=False
+                skipped.append({'from':[int(ex),int(ey)],'reason':'would split the network'}); continue
+            spent+=len(cells)
+            removed.append({'from':[int(ex),int(ey)],'junction':[int(chain[-1][1]),int(chain[-1][0])],'tiles':len(cells)})
+        if removed or skipped:
+            self.log.append({'op':'prune_dead_ends','branches':removed,'removed':len(removed),'tiles':int(spent),
+                             'not_pruned':skipped,'remaining_open_ends':len(self.unallowed_open_ends())})
+        return removed
+    def facility_road_crossings(self):
+        """A road that ran into an airport, port or pier and out the other side: two road
+        ends facing each other across one facility component, each continuing outward.
+        Parallel roads flanking the facility are not crossings.
+        """
+        fac=self.facility
+        if not fac.any(): return []
+        road=roads(self.grid); H,W=road.shape
+        lab,n=nd.label(fac,structure=b.CROSS)
+        out=[]
+        def outward(y,x,axis,sign):
+            """The road reaches the facility here and continues away from it, and is not a
+            road running along the boundary."""
+            if axis=='h':
+                v,u=y,x+sign; par=[(y-1,x),(y+1,x)]
+            else:
+                v,u=y+sign,x; par=[(y,x-1),(y,x+1)]
+            if not (0<=y<H and 0<=x<W) or not road[y,x]: return False
+            if not (0<=v<H and 0<=u<W) or not road[v,u]: return False
+            return not any(0<=a<H and 0<=b<W and road[a,b] for a,b in par)
+        for i in range(1,n+1):
+            m=lab==i; ys,xs=np.where(m)
+            if not len(ys): continue
+            y0,y1,x0,x1=int(ys.min()),int(ys.max()),int(xs.min()),int(xs.max())
+            for y in range(y0,y1+1):
+                xs_row=np.flatnonzero(m[y])
+                for run in np.split(xs_row,np.flatnonzero(np.diff(xs_row)>1)+1):
+                    if not len(run): continue
+                    a,z=int(run[0])-1,int(run[-1])+1
+                    if a<0 or z>=W: continue
+                    if not outward(y,a,'h',-1) or not outward(y,z,'h',1): continue
+                    out.append({'facility':int(i),'axis':'h','from':[a,y],'to':[z,y]})
+            for x in range(x0,x1+1):
+                xs_col=np.flatnonzero(m[:,x])
+                for run in np.split(xs_col,np.flatnonzero(np.diff(xs_col)>1)+1):
+                    if not len(run): continue
+                    a,z=int(run[0])-1,int(run[-1])+1
+                    if a<0 or z>=H: continue
+                    if not outward(a,x,'v',-1) or not outward(z,x,'v',1): continue
+                    out.append({'facility':int(i),'axis':'v','from':[x,a],'to':[x,z]})
+        return out
+    def _ring_path(self,lab_id,a,z,max_steps=600):
+        """Shortest walk in the one-cell ring around facility `lab_id` from a to z, kept on
+        legal road terrain (plain land or a mapped mountain road), outside every facility.
+        The ring is eight-connected so its corners join, and the painted path is made
+        four-connected afterwards (the game needs four-neighbour access).
+        """
+        fac=nd.label(self.facility,structure=b.CROSS)[0]==lab_id
+        ring=nd.binary_dilation(fac,structure=np.ones((3,3),bool))
+        ring&=~self.facility&self.allowed_road()&~water(self.grid)
+        if not ring[a] or not ring[z]: return []
+        H,W=ring.shape; dist={a:0}; parent={a:None}; q=collections.deque([a]); raw=None
+        while q:
+            cur=q.popleft(); d=dist[cur]
+            if d>=max_steps: continue
+            for dy,dx in ((-1,0),(1,0),(0,-1),(0,1)):
+                v,u=cur[0]+dy,cur[1]+dx
+                if not (0<=v<H and 0<=u<W) or not ring[v,u] or (v,u) in dist: continue
+                dist[(v,u)]=d+1; parent[(v,u)]=cur
+                if (v,u)==z:
+                    path=[]; c=(v,u)
+                    while c is not None: path.append(c); c=parent[c]
+                    raw=path[::-1]; break
+                q.append((v,u))
+            if raw: break
+        if not raw: return []
+        path=four_connect(raw)
+        if not all(ring[y,x] for y,x in path): return []
+        return path
+    def connect_around_facilities(self,max_tiles=None):
+        """Rule 2: a road may not point through an airport or a port. Where a road was cut by
+        a facility and shows up on both sides, join the two sides along the facility's own
+        one-cell outer ring instead of through it, so the 40x16/16x40 rectangle and the port
+        and pier footprints stay exactly as they are.
+        """
+        crossings=self.facility_road_crossings()
+        if not crossings: return []
+        hi=rp.density_band()[1]
+        headroom=max(0,int(hi*self.grid.size-roads(self.grid).sum()))
+        cap=headroom if max_tiles is None else max(0,min(headroom,int(max_tiles)))
+        done=[]; skipped=[]; spent=0
+        for c in crossings:
+            a=(c['from'][1],c['from'][0]); z=(c['to'][1],c['to'][0])
+            path=self._ring_path(c['facility'],a,z)
+            if not path:
+                skipped.append({**c,'reason':'no ring route'}); continue
+            new=[(y,x) for y,x in path if not roads(self.grid)[y,x]]
+            if spent+len(new)>cap:
+                skipped.append({**c,'reason':'density budget'}); continue
+            codes=[]
+            for y,x in new:
+                code=self.connect_code(y,x)
+                if code is None: codes=[]; break
+                codes.append((y,x,code))
+            if new and not codes and len(new):
+                skipped.append({**c,'reason':'ring terrain'}); continue
+            changed=0
+            for y,x,code in codes:
+                if self.grid[y,x]!=code:
+                    self.grid[y,x]=code; changed+=1
+            spent+=changed
+            done.append({**c,'tiles':int(len(path)),'added':int(changed)})
+        if done or skipped:
+            self.log.append({'op':'connect_around_facilities','detours':done,'not_detoured':skipped,
+                             'remaining':len(self.facility_road_crossings())})
+        return done
     def degree(self,y,x,road=None):
         """How many four-neighbour road cells touch this cell."""
         road=roads(self.grid) if road is None else road
@@ -831,6 +1017,7 @@ class Editor:
             current=water(self.grid)|self.hidden
         self.log.append({'op':'connect_rivers','changed':int((self.grid!=before).sum())})
     def auto(self):
+        self.protect_facilities()
         self.river_fix(); self.network_fix(); self.facility_fix()
         if components(roads(self.grid))[1]>1: self.network_fix()
         self.drop_unlinkable_fragments()
@@ -860,6 +1047,14 @@ class Editor:
             self.merge_loop_ladders(); self.simplify_loops(); self.trim_short_stubs(2,respect_source=False)
         self.fix_bridges(); self.close_short_gaps()
         if components(roads(self.grid))[1]>1: self.network_fix()
+        # Rule 2 before rule 1: a road cut by an airport or port is taken around the
+        # facility's outer ring, never through it. Then no branch is left dangling in a
+        # field: one that cannot be joined to a road, border or facility is cut back to
+        # its junction, and a facility tile is never allowed to become a road tile.
+        self.connect_around_facilities()
+        self.prune_dead_ends()
+        self.protect_facilities()
+        if len(self.unallowed_open_ends())>0: self.prune_dead_ends()
         # The 'not connected' note belongs to the pre-repair draft; a fragment dropped since then
         # must not leave it behind in an approved report.
         if components(roads(self.grid))[1]<=1:
@@ -873,7 +1068,7 @@ class Editor:
         before=self.grid.copy()
         self._local(action)
         # A command that changes nothing must not be repeated forever instead of fixing the map.
-        if np.array_equal(self.grid,before) and op in ('connect_roads','connect_component','connect_rivers','facility_access','draw_road','draw_river','trim_spur','close_ends','extend_ends','short_gaps','merge_lanes','simplify_loops','fix_bridges'):
+        if np.array_equal(self.grid,before) and op in ('connect_roads','connect_component','connect_rivers','facility_access','draw_road','draw_river','trim_spur','close_ends','extend_ends','short_gaps','merge_lanes','simplify_loops','fix_bridges','prune_ends','route_facilities'):
             raise ValueError('action produced no tile change')
     def _local(self,action):
         op=action.get('op')
@@ -884,6 +1079,8 @@ class Editor:
         if op=='merge_lanes': self.merge_parallel_lanes(); return
         if op=='simplify_loops': self.simplify_loops(); return
         if op=='fix_bridges': self.fix_bridges(); return
+        if op=='prune_ends': self.prune_dead_ends(); return
+        if op=='route_facilities': self.connect_around_facilities(); return
         if op=='connect_component':
             target=None; point=action.get('point'); box=action.get('bbox')
             labs,n,_=components(roads(self.grid))
@@ -980,11 +1177,14 @@ class Editor:
         if getattr(self,'route_footprints',{}):
             d=nd.distance_transform_edt(~r) if r.any() else np.full(g.shape,1000)
             for ident,(footprint,name) in self.route_footprints.items():
-                absent=footprint&(d>8); total=int(footprint.sum()); lost=int(absent.sum())
+                absent=footprint&(d>8)&~self.pruned; total=int(footprint.sum()); lost=int(absent.sum())
                 if lost>=max(8,math.ceil(total*.08)):
                     yy,xx=np.where(absent)
                     route_gaps.append({'id':ident,'name':name,'missing_tiles':lost,'source_tiles':total,'bbox':[int(xx.min()),int(yy.min()),int(xx.max()),int(yy.max())]})
             if route_gaps: errors.append('선택 도로 주요 구간 누락: '+str(len(route_gaps)))
+        # Cells removed on purpose by prune_dead_ends() are excluded from that check above;
+        # they are reported here so a large cut is never invisible in the record.
+        pruned_route_tiles=int(sum((footprint&self.pruned).sum() for footprint,_ in getattr(self,'route_footprints',{}).values()))
         river_gaps=[]
         for sid in np.unique(self.source_labels[w]):
             if not sid: continue
@@ -1000,6 +1200,23 @@ class Editor:
         bridges=self.bridge_audit()
         half=[a for a in bridges if not a['two_bank']]
         if half: errors.append('양안 미연결 교량: '+str(len(half)))
+        # Rule 1: no road may stop in open ground. A frame exit or a road that stops against
+        # an airport, port or pier boundary is the only permitted open end.
+        ring=self.facility_touch()
+        bad_ends=[(y,x) for y,x in self.open_ends() if not ring[y,x]]
+        # A branch that hangs off a junction can be cut back; a network that is a single
+        # open-ended line has no junction anywhere and is reported separately.
+        branch_ends=[(y,x) for y,x in bad_ends if self.road_run(y,x)[1]]
+        if branch_ends: errors.append('허용되지 않은 막다른 도로 끝: '+str(len(branch_ends)))
+        # Rule 2: no road may run into a facility on one side and out the other; the detour
+        # follows the facility's outer ring. An unresolved pair is a hard error.
+        facility_crossings=self.facility_road_crossings()
+        if facility_crossings: errors.append('공항·항구 관통 도로: '+str(len(facility_crossings)))
+        prune_events=[x for x in self.log if x.get('op')=='prune_dead_ends']
+        pruned={'branches':sum(int(x['removed']) for x in prune_events),'tiles':sum(int(x['tiles']) for x in prune_events),
+                'not_pruned':sum(len(x.get('not_pruned') or []) for x in prune_events)}
+        detours=[d for x in self.log if x.get('op')=='connect_around_facilities' for d in x.get('detours') or []]
+        facility_detour={'connected':len(detours),'tiles':sum(int(d.get('added',0)) for d in detours),'unresolved':len(facility_crossings)}
         lane_runs=rp.parallel_runs(r,10,(2,3))
         duplicate=int(rp.lane_cells_from_runs(lane_runs,r.shape).sum())
         loops=len(rp.enclosed_loops(r,40))
@@ -1019,7 +1236,9 @@ class Editor:
                 if i==0 or sizes[i]==0: continue
                 y,x=np.where(labels==i); ret.append({'id':int(i),'tiles':int(sizes[i]),'bbox':[int(x.min()),int(y.min()),int(x.max()),int(y.max())]})
             return ret
-        return {'errors':errors,'road_components':int(rn),'river_components':int(wn),'river_gaps':river_gaps,'route_gaps':route_gaps,'facility_access_missing':access,'road_fraction':float(r.mean()),'open_road_ends':len(self.open_ends()),'counts':{str(int(k)):int(v) for k,v in zip(*np.unique(g,return_counts=True))},'road_regions':regions(rl,rs),'river_regions':regions(wl,ws),'independent_source_systems':int(len(np.unique(self.source_labels[w]))-int((self.source_labels[w]==0).any())),
+        return {'errors':errors,'road_components':int(rn),'river_components':int(wn),'river_gaps':river_gaps,'route_gaps':route_gaps,'facility_access_missing':access,'road_fraction':float(r.mean()),'open_road_ends':len(branch_ends),'open_ends_at_facility':len(self.open_ends())-len(bad_ends),'open_ends_no_junction':len(bad_ends)-len(branch_ends),'counts':{str(int(k)):int(v) for k,v in zip(*np.unique(g,return_counts=True))},'road_regions':regions(rl,rs),'river_regions':regions(wl,ws),'independent_source_systems':int(len(np.unique(self.source_labels[w]))-int((self.source_labels[w]==0).any())),
                 'density':density,'bridges':{'components':len(bridges),'two_bank':len(bridges)-len(half),'half_connected':len(half),'cells':int((g==81).sum()),'unresolved':[a['bbox'] for a in half]},
                 'parallel':{'runs':len(lane_runs),'duplicate_cells':duplicate},'small_loops':loops,
-                'short_gap_ends':short_gaps,'open_ends':len(self.open_ends()),'extend_ends':extended}
+                'short_gap_ends':short_gaps,'open_ends':len(self.open_ends()),'extend_ends':extended,
+                'prune_dead_ends':pruned,'pruned_route_tiles':pruned_route_tiles,'facility_detour':facility_detour,'facility_crossings':facility_crossings[:12],
+                'open_end_tiles':[[int(x),int(y)] for y,x in branch_ends[:40]]}

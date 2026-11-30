@@ -34,7 +34,10 @@ class RealRoadLink(unittest.TestCase):
         self.assertTrue(f.road_connect_corridor.any())
         e=Editor(grid,terrain,f,[]); e.auto()
         self.assertEqual(components(roads(e.grid))[1],1)
-        self.assertGreater(int(roads(e.grid).sum()),int(roads(grid).sum()))
+        # Since 2.2.2 a mapped end that stops in open ground is cut back to its junction, so
+        # the total may be lower than the source; the 2.5 km gap must still be walked along
+        # the mapped residential chain rather than filled in with one straight line.
+        self.assertGreater(int((roads(e.grid)&f.road_connect_corridor).sum()),20)
 
     def test_diagonal_real_corridor_is_repaired(self):
         g=np.zeros((60,200),np.uint8); g[20,10:40]=8; g[20,140:170]=8

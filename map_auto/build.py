@@ -526,6 +526,7 @@ def build(frame,elements,elev):
         else:
             ports.append(q); frame.facility_relocations.append(relocation_record(frame,name,'port',source,q))
     # Road wins on a real river crossing, but not on sea, mountains or facility tiles.
+    facility_mask=np.isin(grid,[PORT,PIER,AIRPORT]); facility_tiles=grid.copy()
     road_land=grid==LAND
     roads,crossings,road_stats,road_missing=rp.layout(objects,source_objects,water,road_land,line_mask,frame,mountain=grid==MOUNTAIN)
     frame.network_removed['road']=road_missing
@@ -533,6 +534,13 @@ def build(frame,elements,elev):
     grid[crossings]=ROAD_RIVER
     tunnels=frame.road_tunnels
     grid[tunnels]=ROAD_TUNNEL
+    # An airport, port or pier tile is never a road tile: a road that aimed at the facility is
+    # broken there and the editor takes it around the outer ring instead of through it.
+    blocked=facility_mask&np.isin(grid,[ROAD,ROAD_RIVER,ROAD_TUNNEL])
+    if blocked.any():
+        grid[blocked]=facility_tiles[blocked]; roads&=~blocked; tunnels&=~blocked
+        frame.road_tunnels=frame.road_tunnels&~blocked
+        notes.append(f'시설 내부 도로 {int(blocked.sum())}칸 차단: 외곽 우회 대상')
     # Road pixels on river terrain that rasterization added (not a detected crossing) are
     # artifacts. One that continues a road run is a bridge cell of that real crossing;
     # an isolated one is removed so no 1-tile road island floats in the water.
