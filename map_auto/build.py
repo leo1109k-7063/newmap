@@ -337,7 +337,7 @@ def _draw_lines(objects,keep):
         for line in (g.geoms if hasattr(g,'geoms') else [g]):
             pts=[(math.floor(x),math.floor(y)) for x,y in line.coords]
             if len(pts)>=2: d.line(pts,fill=1,width=1)
-    return np.asarray(im,bool)
+    return np.array(im,dtype=bool)  # writable: callers OR bank polygons into it
 
 def source_corridors(objects):
     road=_draw_lines(objects,lambda t:(not underground(t)) and t.get('highway') in ROAD_CONNECT_CLASSES)

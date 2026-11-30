@@ -73,6 +73,14 @@ class RealRoadLink(unittest.TestCase):
         isolated=np.isin(grid,[b.ROAD,b.ROAD_TUNNEL])&(grid!=b.ROAD_RIVER)
         self.assertFalse((isolated&(np.roll(grid,1,0)==b.RIVER)&(np.roll(grid,-1,0)==b.RIVER)).any())
 
+    def test_river_bank_polygon_updates_corridor(self):
+        from shapely.geometry import Polygon
+        f=b.Frame(37.56,126.98,25); f.ai_airports=[]
+        bank={'type':'way','id':9,'tags':{'waterway':'riverbank','name':'Main'},'g':Polygon([(100,200),(140,200),(140,260),(100,260)])}
+        with patch.object(b,'geom',side_effect=lambda e,frame:e['g']):
+            grid,_,_,_,_,_=b.build(f,[bank,np.zeros((0,))][:1],np.zeros((500,500)))
+        self.assertTrue((grid==b.RIVER).any())
+
     def test_noop_command_is_rejected(self):
         g=np.zeros((40,40),np.uint8); g[10,5:35]=8
         e=editor(g,None,road_connect_corridor=np.zeros_like(g,bool),road_connect_crossings=np.zeros_like(g,bool))
