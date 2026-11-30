@@ -1,23 +1,19 @@
 {
   "code": "SEO",
   "name": "서울",
-  "status": "REVIEW_REQUIRED",
-  "round": 0,
+  "status": "AI_APPROVED",
+  "round": 2,
   "road_components": 1,
   "river_components": 3,
-  "road_fraction": 0.041796,
-  "errors": [
-    "양안 미연결 교량: 12"
-  ],
-  "issues": [
-    "양안 미연결 교량: 12 bridges failing to connect fully to roads on both banks."
-  ],
+  "road_fraction": 0.041312,
+  "errors": [],
+  "issues": [],
   "center": [
     37.5666791,
     126.9782914
   ],
-  "map_sha256": "61312e3db9882d843d1e031e5435a4ab4cbfaa1d0000e637b6ce3890de2990fe",
-  "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46374098743",
-  "updated": "2026-11-30T07:34:47Z",
+  "map_sha256": "fe96d1b46365ba3f1ca81b0055f8c97958013451ec4d1dd63103c5edf8265718",
+  "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46375727253",
+  "updated": "2026-11-30T07:45:55Z",
   "approved_available": true
 }
