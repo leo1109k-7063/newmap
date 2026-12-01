@@ -33,6 +33,13 @@ MIN_NAME_RUN = 2        # 계획 밖 구간으로 인정하는 최소 실제 구
 # 옆 연결은 여전히 만들 수 없다(원자료에 edge 가 없으면 정렬해도 없다).
 JITTER_STEPS = 32       # 1칸 지터 정렬로 잇는 경로의 최대 길이(짧은 틈·터널 입구 중심)
 JITTER_OFFSETS = tuple((dy, dx) for dy in (0, 1, -1) for dx in (0, 1, -1) if (dy, dx) != (0, 0))
+# 6차: 지터 근거는 **세선화 뒤에만** 쓴다. 1칸 어긋남은 지도 중심선이 세선화되면서 생기는
+# 현상이므로(build.line_mask 래스터 → thin_to_centerline), 세선화 이전 원자료 래스터에는
+# 적용할 근거가 없다. 이전(5차)에는 auto() 초반 network_fix 에서도 지터가 발동해 중심선
+# 스켈레톤 자체를 바꾸었고, 부산 x≈227~239,y=36 물 건너 교량의 서안 앵커(터널 y=36
+# x=225~226)가 세선화에서 지워져 fix_bridges 가 반쪽 교량을 제거했다. 지터를 세선화 뒤로
+# 한정하면 스켈레톤은 4차와 같게 형성되고, 세선화로 생긴 1칸 어긋남은 그대로 근거로 쓴다.
+JITTER_AFTER_THIN_ONLY = True
 LINK_CLASSES = frozenset({'motorway_link','trunk_link','primary_link','secondary_link','tertiary_link','service'})
 # Only straight dry-land abstractions may use unrecorded edges. Actual roads
 # can curve; source-backed paths require a sequence of edges, not a union mask.
@@ -244,6 +251,14 @@ def chain_matches(path,chain,tolerance=1):
     if first is None or last is None: return False
     return (last-first+1)>=max(1,(len(path)+1)//2)
 
+
+def jitter_offsets(ed):
+    """세선화 뒤에만 쓰는 1칸 평행이동 후보. thin_to_centerline 이 지도 중심선을 옮길 때
+    생기는 어긋남이 대상이므로, 아직 세선화하지 않은 편집기에서는 빈 튜플을 돌려준다.
+    (6차: auto() 초반 network_fix 지터가 스켈레톤을 바꾸어 교량 앵커를 없애던 부작용 차단)
+    """
+    if JITTER_AFTER_THIN_ONLY and not getattr(ed,'_rf_thinned',False): return ()
+    return JITTER_OFFSETS
 
 def source(ed):
     graph=getattr(ed,'continuity_source',None)
@@ -600,7 +615,8 @@ def propose(ed,start,max_source=MAX_SOURCE,max_virtual=MAX_VIRTUAL):
         if candidate: return candidate
         # 5차: exact edge 로 출발조차 못 한 경우(1칸 래스터 지터), 같은 way edge 열을 한 번의
         # 평행이동으로 정렬해 다시 본다. 짧은 틈만, 그리고 실제 edge 만 따라간다.
-        for off in JITTER_OFFSETS:
+        # 6차: 이 재시도는 세선화 뒤(jitter_offsets)에만 발동한다.
+        for off in jitter_offsets(ed):
             candidate=source_extension(ed,start,v,chain,g,min(max_source,JITTER_STEPS),ring,
                                        shifted(g.edges,off))
             if candidate: return Extension(candidate.cells,candidate.hit,candidate.kind,candidate.route,
@@ -744,6 +760,7 @@ def connect_components(ed,max_gap=8,target=None):
     def arr_for(off):
         if off not in shifted_cache: shifted_cache[off]=shifted(g.edges,off)
         return shifted_cache[off]
+    offsets=((0,0),)+jitter_offsets(ed)
     for _ in range(40):
         r=roads(ed.grid); lab,n=nd.label(r,structure=CROSS)
         if n<=1: break
@@ -752,7 +769,7 @@ def connect_components(ed,max_gap=8,target=None):
         if target is not None: goals &= np.asarray(target,dtype=bool)
         if not goals.any(): break
         found=None
-        for off in ((0,0),)+JITTER_OFFSETS:
+        for off in offsets:
             limit=900 if off==(0,0) else JITTER_STEPS
             path=_edge_link(ed,arr_for(off),root,goals,r,limit)
             if not path: continue
@@ -960,6 +977,13 @@ def install(Editor):
     absent=[k for k in required if not hasattr(Editor,k)]
     if absent: raise RuntimeError('route-first integration incompatible: '+', '.join(absent))
     old_auto,old_metrics,old_local,old_clone=Editor.auto,Editor.metrics,Editor.local,Editor.clone
+    old_thin=getattr(Editor,'thin_to_centerline',None)
+    def thin_to_centerline(self,*a,**k):
+        # 6차: 지터 재연결은 세선화 뒤에만 유효한 근거다. 세선화가 실제로 돌았다는 사실을
+        # 편집기에 표시해 jitter_offsets() 가 그 뒤부터 1칸 정렬을 쓰게 한다.
+        r=old_thin(self,*a,**k)
+        self._rf_thinned=True
+        return r
     def clone(self):
         z=old_clone(self)
         # The upstream clone shallow-copies crossing and some auxiliary arrays.
@@ -1020,5 +1044,6 @@ def install(Editor):
         m['errors']=list(dict.fromkeys(errors)); return m
     Editor.link_components=links; Editor.close_open_ends=close; Editor.close_short_gaps=short
     Editor.extend_ends=extend_ends; Editor.short_gap_ends=short_ends; Editor.prune_dead_ends=prune
+    Editor.thin_to_centerline=thin_to_centerline if old_thin is not None else old_thin
     Editor.trim_short_stubs=trim; Editor.link_diagonal_touches=diagonal_repair; Editor.auto=auto; Editor.local=local; Editor.metrics=metrics; Editor.clone=clone
     Editor._route_first_installed=True

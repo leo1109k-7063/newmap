@@ -21,6 +21,10 @@ class Fixture:
         self.required_road = self.facility.copy(); self.pruned = self.facility.copy()
         self.route_footprints = {}
         self.continuity_source = rc.SourceGraph(shape); self.continuity_selected = frozenset(); self.log = []
+        # 6차: 1칸 지터 근거는 세선화 뒤에만 쓴다. 이 fixture 는 이미 중심선이 세선화된
+        # 지도 상태를 모사하므로(5차 계약) 그 표시를 켜 둔다. 세선화 이전 동작은
+        # test_round6_thin_jitter.py 가 따로 고정한다.
+        self._rf_thinned = True
 
     def draw(self, a, b, code=8):
         for p in rc.digital_line(a, b): self.grid[p] = code
