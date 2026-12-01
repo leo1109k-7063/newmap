@@ -196,7 +196,17 @@ def run_city(city,out,rounds=10):
         if not review_valid(r): raise ValueError('invalid AI review schema')
         return r
     progress(out,code,'initial_draft'); e,plan=build_editor(plan); (folder/'initial.png').write_bytes(ai.png(e.grid))
-    progress(out,code,'algorithm_repair'); e.auto(); m=e.metrics(); best=(e.clone(),copy.deepcopy(plan),m,0,None); save(e,plan,m,'REVIEW_PENDING',0)
+    progress(out,code,'algorithm_repair'); e.auto(); m=e.metrics()
+    # 문제 B: 실제 원자료 edge 로 확인된 같은 이름 본선 구간을 계획 JSON 에도 반영한다.
+    # 지도 타일을 새로 그리지 않는 순수 계획 보정이며, 어떤 검사도 완화하지 않는다.
+    if getattr(e,'plan_corrections',None):
+        known={r[0] for r in ctx.get('catalog',{}).get('road',[]) if r}
+        plan,added=rc.apply_plan_corrections(plan,e.plan_corrections,known)
+        e.details=dict(getattr(e,'details',{}) or {})
+        e.details['plan_corrections']=list(e.plan_corrections)
+        e.details['plan_correction_added']=added
+        m=e.metrics()
+    best=(e.clone(),copy.deepcopy(plan),m,0,None); save(e,plan,m,'REVIEW_PENDING',0)
     last_review=None; reason='maximum AI revisions reached'; stalled=0; previous_state=None
     # Initial review plus at most ten revision transactions. Rejected/no-op edits consume a round.
     for i in range(rounds+1):

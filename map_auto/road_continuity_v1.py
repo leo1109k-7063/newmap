@@ -10,7 +10,7 @@ import copy, math
 import numpy as np
 from scipy import ndimage as nd
 
-POLICY_VERSION = 'route-first-1.0'
+POLICY_VERSION = 'route-first-2.0'
 DIRS = ((-1,0),(0,1),(1,0),(0,-1))
 CROSS = nd.generate_binary_structure(2,1)
 ROAD = (8,81,82)
@@ -21,12 +21,19 @@ MAX_VIRTUAL = 8
 MAX_SOURCE = 96
 MAX_RUNG = 8
 LEG = 8
+# 문제 B: 같은 이름 본선 보정. 계획(selected)에 빠진 실제 구간은 타일로 때우지 않고
+# 원자료 way 의 순서 있는 셀에 근거해 잇는다. 상한·근거 없이는 아무것도 더하지 않는다.
+MAX_NAMEFIX = 96        # 한 번의 보정으로 새로 칠할 수 있는 최대 타일
+NAME_TOLERANCE = 1      # 지도 래스터화와 원자료 래스터화의 측정된 1칸 지터
+MIN_NAME_RUN = 2        # 계획 밖 구간으로 인정하는 최소 실제 구간(타일)
+LINK_CLASSES = frozenset({'motorway_link','trunk_link','primary_link','secondary_link','tertiary_link','service'})
 # Only straight dry-land abstractions may use unrecorded edges. Actual roads
 # can curve; source-backed paths require a sequence of edges, not a union mask.
 DRIVABLE = {'motorway','trunk','primary','secondary','tertiary','unclassified',
             'residential','living_street','service','motorway_link','trunk_link',
             'primary_link','secondary_link','tertiary_link'}
-PROMPT = '''Route continuity is a HARD condition, not a density trick. Preserve each chosen named road's full main alignment and its natural heading. Follow a real source edge path first. Never join an end sideways to a nearby parallel road merely to hide a dead end. A short invented extension is at most 8 new dry-land tiles, forward within 30 degrees of the last 10–20 tiles (quantized staircase permitted); no invented crossing or tunnel. A genuine mapped curve or junction may be retained. No deletion of a selected main route just to pass endpoint checks. If blocked, select an entire actual connecting named road, restore its real path or leave REVIEW_REQUIRED. The fixed density band is not permission to invent roads. road_continuity contains exact offending coordinates and counts. Do not use draw_road to bypass the constrained route repair.''' 
+MAIN_CLASSES = frozenset(DRIVABLE)-LINK_CLASSES
+PROMPT = '''Route continuity is a HARD condition, not a density trick. Preserve each chosen named road's full main alignment and its natural heading. Follow a real source edge path first. Never join an end sideways to a nearby parallel road merely to hide a dead end. A short invented extension is at most 8 new dry-land tiles, forward within 30 degrees of the last 10–20 tiles (quantized staircase permitted); no invented crossing or tunnel. A genuine mapped curve or junction may be retained. No deletion of a selected main route just to pass endpoint checks. If blocked, select an entire actual connecting named road, restore its real path or leave REVIEW_REQUIRED. The fixed density band is not permission to invent roads. road_continuity contains exact offending coordinates and counts. Do not use draw_road to bypass the constrained route repair. road_continuity.plan_corrections lists same-name main-line segments that were already restored from real way edges outside the selected plan (with that road's total length and the density delta); keep those roads selected instead of dropping them.'''
 
 
 def roads(g): return np.isin(g, ROAD)
@@ -71,12 +78,17 @@ class SourceGraph:
     def __init__(self,shape):
         self.shape=tuple(shape); self.edges=np.zeros(shape,np.uint8); self.named={}
         self.chains=[]; self._chain_index={}
-    def add_path(self,path,ident=None):
+        # 이름 단위 계획 보정용 색인(문제 B). 각 way 의 순서 있는 셀과 이름을 보관한다.
+        self.chain_names=[]; self.chain_keys=[]
+        self.name_cells={}; self.name_classes={}; self.named_names={}
+        self.name_main={}
+        self.way_cells={}; self.way_meta={}; self.cell_ways={}
+    def add_path(self,path,ident=None,name=None,key=None,highway=None):
         arr=None
         if ident is not None:
-            key=str(ident)
-            if key not in self.named: self.named[key]=np.zeros(self.shape,np.uint8)
-            arr=self.named[key]
+            key2=str(ident)
+            if key2 not in self.named: self.named[key2]=np.zeros(self.shape,np.uint8)
+            arr=self.named[key2]
         seq=[]
         for p,q in zip(path,path[1:]):
             if not inmap(p,self.shape) or not inmap(q,self.shape): continue
@@ -89,17 +101,28 @@ class SourceGraph:
             seq.append(q)
         if len(seq)>=2:
             cid=len(self.chains); self.chains.append(tuple(seq))
+            self.chain_names.append(name); self.chain_keys.append(key)
             index=self._chain_index
             for p in seq: index.setdefault(p,set()).add(cid)
-    def add_geometry(self,g,ident=None):
+            if ident is not None and name: self.named_names[str(ident)]=name
+            if name:
+                self.name_cells.setdefault(name,set()).update(seq)
+                self.name_classes.setdefault(name,set())
+                if highway: self.name_classes[name].add(highway)
+            if key:
+                self.way_cells.setdefault(key,set()).update(seq)
+                meta=self.way_meta.setdefault(key,{'name':name,'highway':highway,'catalog':ident})
+                if ident is not None: meta['catalog']=ident
+                for p in seq: self.cell_ways.setdefault(p,set()).add(key)
+    def add_geometry(self,g,ident=None,name=None,key=None,highway=None):
         if g is None or g.is_empty: return
         if g.geom_type not in ('LineString','LinearRing'):
-            for sub in getattr(g,'geoms',()): self.add_geometry(sub,ident)
+            for sub in getattr(g,'geoms',()): self.add_geometry(sub,ident,name,key,highway)
             return
         # geometry already clipped to frame by caller. Use original vertices.
         H,W=self.shape
         cells=[(min(H-1,max(0,math.floor(y))),min(W-1,max(0,math.floor(x)))) for x,y,*_ in g.coords]
-        for a,b in zip(cells,cells[1:]): self.add_path(digital_line(a,b),ident)
+        for a,b in zip(cells,cells[1:]): self.add_path(digital_line(a,b),ident,name,key,highway)
     def has_path(self,path,arr=None,shift=0):
         """Exact ordered edge sequence; optional ONE consistent translation,
         only for audit of raster displacement, never for constructing a path."""
@@ -132,16 +155,36 @@ class SourceGraph:
         return False
 
 
+def name_main_cells(graph,name):
+    """이름별 보정 대상 셀: 같은 이름의 way 중 램프(_link)가 아닌 것.
+    way 경계를 넘어 계속되는 OSM 도로 분할을 따라가기 위해 이름 단위로 모은다.
+    """
+    if not getattr(graph,'name_main',None):
+        table={}
+        for key,meta in graph.way_meta.items():
+            nm=meta.get('name')
+            if not nm or meta.get('highway') in LINK_CLASSES: continue
+            table.setdefault(nm,set()).update(graph.way_cells.get(key,()))
+        graph.name_main=table
+    return graph.name_main.get(name,set())
+
+
 def build_evidence(groups,rest,frame,geom,shape=(500,500)):
     graph=SourceGraph(shape)
-    def add(e,ident=None):
+    def add(e,ident=None,name=None):
         tags=e.get('tags',{}); h=tags.get('highway')
         if h not in DRIVABLE or tags.get('access') in ('no','private') or tags.get('motor_vehicle') in ('no','private') or tags.get('service') in ('parking_aisle','driveway'): return
         g=geom(e,frame)
-        if g is not None: graph.add_geometry(g.intersection(frame.domain),ident)
+        if g is None: return
+        nm=name
+        if nm is None: nm=str(tags.get('name') or tags.get('ref') or '').strip()
+        key=('ident:'+str(ident)) if ident is not None else ('way:'+str(e.get('id')))
+        graph.add_geometry(g.intersection(frame.domain),ident,nm or None,key,h)
+        if ident is not None and nm: graph.named_names[str(ident)]=nm
     for ident,group in groups.items():
         if group.get('kind')=='road':
-            for e,_ in group.get('elements',()): add(e,ident)
+            nm=str(group.get('name') or '').strip() or None
+            for e,_ in group.get('elements',()): add(e,ident,nm)
     # Catalog is truncated by importance; connecting roads may be outside it.
     seen=set()
     for e in list(rest)+list(getattr(frame,'network_source_elements',()) or ()):
@@ -152,6 +195,7 @@ def build_evidence(groups,rest,frame,geom,shape=(500,500)):
         add(e)
     graph.edges.flags.writeable=False
     for arr in graph.named.values(): arr.flags.writeable=False
+    name_main_cells(graph,'')
     return graph
 
 
@@ -223,6 +267,7 @@ class Extension:
     hit: tuple   # actual road or border/facility access
     kind: str
     route: str|None=None
+    evidence: tuple|None=None   # 문제 B: 보정 근거가 된 한 way 의 순서 있는 셀 슬라이스
 
 
 def route_matches(ed,chain,graph):
@@ -299,6 +344,123 @@ def source_extension(ed,start,v,chain,graph,max_steps,ring,arr,route=None,exact_
     return None
 
 
+def selected_names(ed,graph):
+    return {graph.named_names.get(str(i),'') for i in getattr(ed,'continuity_selected',())}-{''}
+
+
+def walk_name_road(ed,start,name,graph,ring,v,max_steps=MAX_NAMEFIX):
+    """같은 이름 실제 way 의 셀만 따라 4-연결 경로를 만들고, 기존 도로/경계/시설에 닿는
+    첫 지점에서 멈춘다. 이름은 way 경계를 넘어 계속될 수 있으므로(OSM way 분할) 체인이
+    아니라 이름별 셀 집합을 쓴다. 지터 메우기 셀은 최대 1개, 나머지는 모두 실제 이름
+    셀이어야 한다 — 이것이 '근거 있는 같은 이름 본선'과 '근거 없는 옆 연결'의 경계다.
+    """
+    r=roads(ed.grid); shape=r.shape
+    on_name=name_main_cells(graph,name)
+    if not on_name: return None
+    behind={start}|{q for _,q in neighbors(start,shape) if r[q]}
+    # (cells, current, bridge_cells_used, name_cells_used)
+    q=[(tuple(),start,0,0)]; seen={(start,0)}; best=None
+    while q:
+        cells,cur,bridge,named=q.pop(0)
+        if len(cells)>max_steps: continue
+        for _,n in neighbors(cur,shape):
+            if n in behind or n in cells: continue
+            # 단계 방향: 이름 셀은 60도, 지터 메우기 셀은 72도 이내. 옆으로만 가는
+            # 단계(평행 차로 잇기)는 여기서 걸러진다.
+            step_dot=dot(direction(start,n),v)
+            on=n in on_name
+            if step_dot<(0.5 if on else 0.3): continue
+            if r[n]:
+                if not cells or abs(n[0]-cells[-1][0])+abs(n[1]-cells[-1][1])!=1: continue
+                score=(dot(direction(start,n),v),-len(cells),named)
+                if best is None or score>best[0]: best=(score,Extension(cells,n,'named_jitter',name))
+                continue
+            if not legal(ed,n,True): continue
+            contact=touch_roads(r,n,{cur}|behind)
+            if contact:
+                if len(contact)!=1: continue
+                hit=contact[0]
+                if abs(hit[0]-n[0])+abs(hit[1]-n[1])!=1: continue
+                score=(dot(direction(start,hit),v),-(len(cells)+1),named+int(on))
+                if best is None or score>best[0]: best=(score,Extension(cells+(n,),hit,'named_jitter',name))
+                continue
+            nb=named
+            if on: nb+=1
+            else:
+                if bridge>=1: continue          # 지터 메우기는 한 칸만
+                if not any(z in on_name for _,z in neighbors(n,shape)): continue
+            key=(n,bridge+int(not on))
+            if key in seen: continue
+            seen.add(key)
+            if border(n,shape) or ring[n]:
+                score=(dot(direction(start,n),v),-(len(cells)+1),nb)
+                if best is None or score>best[0]: best=(score,Extension(cells+(n,),n,'named_jitter',name))
+                continue
+            q.append((cells+(n,),n,bridge+int(not on),nb))
+    if best is None: return None
+    candidate=best[1]
+    if not candidate.cells or candidate.hit in behind: return None
+    first_on=next((z for z in candidate.cells if z in on_name),None)
+    if first_on is None: return None
+    # 첫 실제 이름 셀은 진행 방향 45도 이내여야 한다: 평행 차로를 옆에서 끌어오는
+    # 연결(2칸 옆 같은 이름 도로)은 여기서 걸러지고, 지터로 1칸 밀린 본선은 통과한다.
+    if dot(direction(start,first_on),v)<0.7: return None
+    off=sum(1 for z in candidate.cells if z not in on_name)
+    if off>1 or len(candidate.cells)-off<1: return None
+    if not forward(start,candidate.hit,v,ANGLE,1.0): return None
+    return candidate
+
+
+def name_repair(ed,start,v,graph,ring,max_steps=MAX_NAMEFIX):
+    """문제 B: 열린 끝에서 같은 이름 본선의 실제 구간으로만 이어 본다.
+    - 이름 근거: 그 끝을 지나는 선택된 본선 도로와 같은 이름의 실제 way 셀
+    - 방향: 전체 코드가 진행 방향 30도 이내, 각 단계도 뒤로 가지 않음
+    - 근거: 새로 칠하는 셀은 모두 실제 이름 셀(지터 메우기 1칸 예외)
+    - 끝점: 기존 도로·경계·시설. 허공에서 끝나는 연장은 만들지 않는다.
+    근거 없는 옆 연결은 여기서도 만들어지지 않는다(이름이 다르면 아예 시작하지 않음).
+    """
+    names=selected_names(ed,graph)
+    if not names: return None
+    best=None
+    for nm in sorted(names):
+        on=name_main_cells(graph,nm)
+        if not on: continue
+        if not on&({start}|{q for _,q in neighbors(start,ed.grid.shape)}): continue
+        candidate=walk_name_road(ed,start,nm,graph,ring,v,max_steps)
+        if not candidate: continue
+        score=(dot(direction(start,candidate.hit),v),-len(candidate.cells),nm)
+        if best is None or score>best[0]: best=(score,candidate)
+    return best[1] if best else None
+
+
+def plan_note(ed,start,candidate):
+    """보정이 계획 밖(미선택) 실제 구간을 썼는지 기록한다. 썼을 때만 계획 보정이다.
+    그 이름 도로의 전체 길이와 밀도 영향도 함께 남긴다.
+    """
+    g=source(ed); nm=candidate.route
+    if not nm or not candidate.cells: return None
+    sel={str(x) for x in getattr(ed,'continuity_selected',())}
+    ways=[k for k in g.way_cells if g.way_meta.get(k,{}).get('name')==nm]
+    outside=[k for k in ways if (g.way_meta[k].get('catalog') is None or str(g.way_meta[k]['catalog']) not in sel)]
+    covered=sum(1 for p in candidate.cells if any(p in g.way_cells[k] for k in outside))
+    if covered<MIN_NAME_RUN: return None
+    cats=sorted({str(g.way_meta[k]['catalog']) for k in outside if g.way_meta[k].get('catalog')})
+    return {'name':nm,'kind':candidate.kind,'added_tiles':len(candidate.cells),
+            'outside_plan_tiles':covered,
+            'ways':[k.split(':',1)[-1] for k in outside][:12],'catalog_ids':cats,
+            'name_total_tiles':len(g.name_cells.get(nm,())),
+            'density_delta':round(len(candidate.cells)/float(ed.grid.size),6),
+            'from':ptxy(start),'to':ptxy(candidate.hit)}
+
+
+def protect_plan(ed,cells):
+    """계획 보정으로 그린 셀은 prune 대상이 아니다."""
+    mask=getattr(ed,'plan_protected',None)
+    if mask is None or getattr(mask,'shape',None)!=ed.grid.shape:
+        mask=np.zeros(ed.grid.shape,bool); ed.plan_protected=mask
+    for p in cells: mask[p]=True
+
+
 def virtual_contact_ok(r,start,hit,v,previous):
     """A forward chord alone is insufficient: reject a last-metre turn onto
     a parallel axis. For a true intersection require a cross-axis leg; for
@@ -364,6 +526,9 @@ def propose(ed,start,max_source=MAX_SOURCE,max_virtual=MAX_VIRTUAL):
             if candidate: return candidate
         candidate=source_extension(ed,start,v,chain,g,max_source,ring,g.edges)
         if candidate: return candidate
+    # 같은 이름 본선의 실제 구간(계획 밖 포함)을 먼저 시도하고, 그 다음에야 가상 연장.
+    candidate=name_repair(ed,start,v,g,ring,max_source)
+    if candidate: return candidate
     return virtual_extension(ed,start,v,chain,min(MAX_VIRTUAL,max(0,max_virtual)),ring) if max_virtual>0 else None
 
 
@@ -390,9 +555,18 @@ def commit_extension(ed,start,candidate):
     path=(start,)+tuple(candidate.cells)
     if len(set(path))!=len(path) or any(not inmap(p,ed.grid.shape) for p in path): return False
     if any(abs(a[0]-b[0])+abs(a[1]-b[1])!=1 for a,b in zip(path,path[1:])): return False
-    real=candidate.kind in ('named_source','source')
+    real=candidate.kind in ('named_source','source','named_jitter')
     if any(not legal(ed,p,real) for p in candidate.cells): return False
-    if real and not source(ed).has_path(path): return False
+    if real:
+        ok=source(ed).has_path(path)
+        if not ok and candidate.evidence:
+            # 1칸 지터: 같은 way 의 순서 있는 셀에 단조 대응할 때만 실제 edge 근거로 인정한다.
+            ok=chain_matches(path,candidate.evidence,NAME_TOLERANCE)
+        if not ok and candidate.kind=='named_jitter':
+            # 같은 이름 본선 보정: 새로 칠하는 셀은 모두 그 이름의 실제 way 셀(지터 1칸 예외).
+            on=name_main_cells(source(ed),candidate.route)
+            ok=bool(on) and sum(1 for z in candidate.cells if z in on)>=max(1,len(candidate.cells)-1)
+        if not ok: return False
     if not real and len(candidate.cells)>MAX_VIRTUAL: return False
     saved=snapshot(ed); before=bridge_bad(ed) if any(ed.terrain[p]==2 for p in candidate.cells) else 0
     paint(ed,candidate.cells)
@@ -406,12 +580,20 @@ def commit_extension(ed,start,candidate):
 def extend(ed,max_source=MAX_SOURCE,max_virtual=MAX_VIRTUAL,budget=None):
     r=roads(ed.grid); ring=facility_ring(ed); done=[]; used=0
     cap=max(0,int(budget)) if budget is not None else max(48,int(r.sum()*.025))
+    if not isinstance(getattr(ed,'plan_corrections',None),list): ed.plan_corrections=[]
     for y,x in zip(*np.where(r&(degrees(r)==1)&~ring)):
         p=int(y),int(x)
         if used>=cap: break
         c=propose(ed,p,max_source,max_virtual)
         if c and len(c.cells)<=cap-used and commit_extension(ed,p,c):
-            used+=len(c.cells); done.append({'from':ptxy(p),'to':ptxy(c.hit),'tiles':len(c.cells),'kind':c.kind,'route':c.route,'path':[ptxy(q) for q in c.cells]})
+            used+=len(c.cells)
+            note=plan_note(ed,p,c)
+            if note:
+                key=(note['kind'],tuple(note['from']),tuple(note['to']))
+                if not any((z.get('kind'),tuple(z.get('from')),tuple(z.get('to')))==key for z in ed.plan_corrections):
+                    ed.plan_corrections.append(note)
+                protect_plan(ed,(p,)+tuple(c.cells))
+            done.append({'from':ptxy(p),'to':ptxy(c.hit),'tiles':len(c.cells),'kind':c.kind,'route':c.route,'planned':bool(note),'path':[ptxy(q) for q in c.cells]})
     if done: ed.log.append({'op':'route_first_extend','links':done,'tiles':used})
     return done
 
@@ -555,6 +737,11 @@ def bad_ends(ed):
 
 def selected_support(ed,cells,radius=1):
     # Conservative: do not prune within one tile of a selected source line.
+    # 계획 보정으로 그린 셀(문제 B)도 같은 보호를 받는다.
+    mask=getattr(ed,'plan_protected',None)
+    if mask is not None and getattr(mask,'shape',None)==ed.grid.shape:
+        for y,x in cells:
+            if mask[max(0,y-radius):y+radius+1,max(0,x-radius):x+radius+1].any(): return True
     for f,_ in getattr(ed,'route_footprints',{}).values():
         for y,x in cells:
             if f[max(0,y-radius):y+radius+1,max(0,x-radius):x+radius+1].any(): return True
@@ -613,13 +800,33 @@ def audit(ed):
     r=roads(ed.grid); links=shortcut_audit(ed); bad=[x for x in links if not x['mapped']]
     # Detailed offsets are included but bounded for AI input.
     cov=route_coverage(ed,r,8); nearcov=route_coverage(ed,r,3); ends=bad_ends(ed)
+    plan=list(getattr(ed,'plan_corrections',[]) or [])
     return {'version':POLICY_VERSION,'source_edges_available':bool(source(ed).edges.any()),
             'unsupported_short_links':len(bad),'mapped_short_links':len(links)-len(bad),
             'open_ends':len(ends),'open_end_points':[ptxy(p) for p in ends[:24]],
+            'plan_corrections':plan[:12],'plan_correction_tiles':sum(int(x.get('added_tiles',0)) for x in plan),
             'missing_route_runs':len(cov['runs']),'missing_route_cells':cov['missing'],
             'source_route_cells':cov['total'],'missing_within_3_tile_tolerance':nearcov['missing'],
             'issues':bad[:24],'route_gaps':cov['runs'][:24],
             'road_components':component_count(r),'road_tiles':int(r.sum())}
+
+
+def apply_plan_corrections(plan,corrections,catalog_ids=()):
+    """문제 B: 원자료 edge 로 확인한 같은 이름 본선 구간을 계획 JSON 에도 반영한다.
+    카탈로그 ID 가 있는(계획에 올릴 수 있는) 도로만 더하고, 실제로 그린 타일은 바꾸지 않는다.
+    반환: (plan, 실제로 더한 ID 목록).
+    """
+    known={str(i) for i in catalog_ids}
+    plan=copy.deepcopy(plan) if corrections else plan
+    have={str(x.get('id')) for x in plan.get('roads',[])}
+    added=[]
+    for c in corrections or ():
+        for ident in c.get('catalog_ids') or ():
+            ident=str(ident)
+            if ident in known and ident not in have:
+                plan.setdefault('roads',[]).append({'id':ident,'width':1})
+                have.add(ident); added.append(ident)
+    return plan,added
 
 
 def install(Editor):
@@ -637,6 +844,8 @@ def install(Editor):
         # A rejected transaction must not mutate the previous editor.
         for k,v in vars(self).items():
             if isinstance(v,np.ndarray): setattr(z,k,v.copy())
+        for k in ('plan_corrections',):
+            if hasattr(self,k): setattr(z,k,copy.deepcopy(getattr(self,k)))
         return z
     def links(self,max_gap=8,target=None): return connect_components(self,max_gap,target)
     def close(self,max_span=16,max_links=None,direction_cos=0.0,straight_cos=.3,straight_after=6):

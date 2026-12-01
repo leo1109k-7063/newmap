@@ -13,12 +13,15 @@ class Fixture:
         self.continuity_source=rc.SourceGraph(shape); self.continuity_selected=frozenset(); self.log=[]
     def draw(self,a,b,code=8):
         for p in rc.digital_line(a,b): self.grid[p]=code
-    def source(self,a,b,name=None): self.continuity_source.add_path(rc.digital_line(a,b),name)
-    def select(self,name,points):
+    def source(self,a,b,name=None,highway=None,graph_name=None):
+        # 카탈로그 도로처럼 ident 와 이름을 함께 준다(build_evidence 와 같은 형태).
+        self.continuity_source.add_path(rc.digital_line(a,b),name,graph_name or name,
+                                        ('ident:'+str(name)) if name else None,highway)
+    def select(self,name,points,graph_name=None):
         self.continuity_selected=self.continuity_selected|{name}
         f=np.zeros_like(self.grid,bool)
         for a,b in zip(points,points[1:]):
-            self.source(a,b,name)
+            self.source(a,b,name,graph_name=graph_name)
             for p in rc.digital_line(a,b): f[p]=True
         self.route_footprints[name]=(f,name)
 
@@ -163,5 +166,91 @@ class RouteFirstTests(unittest.TestCase):
         self.assertEqual(rc.diagonal_repair(e),0)
         e.source((20,20),(21,21)); self.assertEqual(rc.diagonal_repair(e),1)
         self.assertEqual(rc.component_count(rc.roads(e.grid)),1)
+
+    # ---- 문제 B: 이름 단위 계획 보정 ----
+    def _main_and_connector(self,connector_name='A',connector_class=None,connector_ident=None,y0=26,y1=34):
+        """선택된 본선(A)이 (25,20) 에서 끝나고, 같은 이름의 계획 밖 실제 구간이
+        (26,20)..(34,20) 로 이어진 뒤 (35,*) 교차로에 닿는 상황. 빈 구간 9칸은
+        가상 연장 상한(8)을 넘으므로 가상 연장으로는 메울 수 없다."""
+        e=Fixture(); e.draw((0,20),(25,20)); e.select('D1',[(0,20),(25,20)],graph_name='A')
+        e.draw((35,5),(35,35)); e.source((35,5),(35,35))
+        e.continuity_source.add_path(rc.digital_line((y0,20),(y1,20)),connector_ident,connector_name,
+                                     'ident:'+str(connector_ident) if connector_ident else 'way:9001',connector_class)
+        return e
+
+    def test_same_name_unselected_segment_is_joined_and_planned(self):
+        e=self._main_and_connector(connector_ident='D2')
+        c=rc.propose(e,(25,20))
+        self.assertIsNotNone(c); self.assertEqual(c.kind,'named_jitter'); self.assertEqual(c.route,'A')
+        self.assertEqual(c.hit,(35,20)); self.assertEqual(len(c.cells),9)
+        self.assertTrue(rc.commit_extension(e,(25,20),c))
+        self.assertTrue(all(e.grid[y,20]==8 for y in range(0,36)))
+        note=rc.plan_note(e,(25,20),c)
+        self.assertIsNotNone(note); self.assertEqual(note['name'],'A'); self.assertEqual(note['catalog_ids'],['D2'])
+        self.assertEqual(note['outside_plan_tiles'],9); self.assertGreater(note['name_total_tiles'],9)
+        plan,added=rc.apply_plan_corrections({'roads':[{'id':'D1','width':1}]},[note],['D1','D2'])
+        self.assertEqual(added,['D2']); self.assertEqual([x['id'] for x in plan['roads']],['D1','D2'])
+
+    def test_extend_records_plan_correction_and_protects_cells(self):
+        e=self._main_and_connector(connector_ident='D2')
+        done=rc.extend(e)
+        self.assertTrue(done); self.assertTrue(done[0]['planned'])
+        self.assertEqual(len(e.plan_corrections),1)
+        self.assertTrue(rc.selected_support(e,[(27,20)],radius=0))
+        self.assertEqual(rc.audit(e)['plan_correction_tiles'],9)
+
+    def test_different_name_continuation_is_not_a_plan_correction(self):
+        e=self._main_and_connector(connector_name='B')
+        self.assertIsNone(rc.propose(e,(25,20)))
+        self.assertFalse(e.grid[26,20]); self.assertIn((25,20),rc.bad_ends(e))
+
+    def test_ramp_of_same_name_is_not_plan_evidence(self):
+        e=self._main_and_connector(connector_class='primary_link')
+        self.assertIsNone(rc.propose(e,(25,20))); self.assertFalse(e.grid[26,20])
+
+    def test_same_name_unclassified_segment_is_usable(self):
+        e=self._main_and_connector(connector_class='unclassified')
+        c=rc.propose(e,(25,20)); self.assertIsNotNone(c); self.assertEqual(c.kind,'named_jitter')
+        self.assertTrue(rc.commit_extension(e,(25,20),c)); self.assertTrue(e.grid[34,20])
+
+    def test_same_name_service_segment_is_not_main_line(self):
+        # 같은 이름이라도 service(주차장 진입·골목)는 본선 근거가 아니다.
+        e=self._main_and_connector(connector_class='service')
+        self.assertIsNone(rc.propose(e,(25,20))); self.assertFalse(e.grid[26,20])
+
+    def test_same_name_continuation_must_land_on_road(self):
+        e=Fixture(); e.draw((0,20),(25,20)); e.select('D1',[(0,20),(25,20)],graph_name='A')
+        e.continuity_source.add_path(rc.digital_line((26,20),(34,20)),None,'A','way:9002','tertiary')
+        self.assertIsNone(rc.propose(e,(25,20))); self.assertFalse(e.grid[26,20])
+
+    def test_parallel_same_name_carriageway_is_not_runged(self):
+        # 같은 이름의 평행 차로가 2칸 옆에 있고, 그 차로만 교차로에 닿는 상황.
+        # 본선이 끝난 자리에서 옆 차로로 꺾어 들어가는 1~2칸 연결은 만들지 않는다.
+        e=Fixture(); e.draw((0,20),(25,20)); e.select('D1',[(0,20),(25,20)],graph_name='A')
+        e.draw((0,22),(69,22)); e.source((0,22),(69,22),'A',graph_name='A')
+        e.draw((35,5),(35,35)); e.source((35,5),(35,35))
+        self.assertIsNone(rc.propose(e,(25,20))); self.assertFalse(e.grid[25,21]); self.assertFalse(e.grid[26,21])
+        self.assertEqual(rc.audit(e)['unsupported_short_links'],0)
+
+    def test_apply_plan_corrections_ignores_unknown_and_duplicates(self):
+        plan={'roads':[{'id':'D1','width':1}]}
+        notes=[{'catalog_ids':['D9','D1','D2']}]
+        plan,added=rc.apply_plan_corrections(plan,notes,['D1','D2'])
+        self.assertEqual(added,['D2']); self.assertEqual([x['id'] for x in plan['roads']],['D1','D2'])
+        again,_=rc.apply_plan_corrections(plan,[{'catalog_ids':['D2']}],['D2'])
+        self.assertEqual([x['id'] for x in again['roads']],['D1','D2'])
+
+    def test_clone_keeps_plan_corrections_separate(self):
+        class Stub(Fixture):
+            def clone(self): return copy.copy(self)
+            def auto(self): return self
+            def metrics(self): return {'errors':[]}
+            def local(self,a): return None
+            link_components=close_open_ends=close_short_gaps=short_gap_ends=extend_ends=prune_dead_ends=trim_short_stubs=lambda self,*a,**k:None
+        rc.install(Stub)
+        e=Stub(); e.draw((0,20),(69,20)); e.plan_corrections=[{'name':'A'}]
+        z=e.clone(); z.plan_corrections.append({'name':'B'})
+        self.assertEqual([x['name'] for x in e.plan_corrections],['A'])
+
 
 if __name__=='__main__': unittest.main(verbosity=2)
