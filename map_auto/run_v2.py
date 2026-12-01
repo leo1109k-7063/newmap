@@ -254,7 +254,11 @@ def run_city(city,out,rounds=10):
             for action in actions:
                 if action.get('op') not in ('select','drop','width'):
                     candidate.local(action); local.append(action)
-            candidate.auto(); m2=candidate.metrics(); h=digest(candidate.grid)
+            # 4차: 계획 명령도 로컬 명령도 실제로 아무것도 바꾸지 않았으면(auto() 는 멱등이 아니므로
+            # 다시 돌리면 지도가 수천 타일 바뀐다) 재실행하지 않고 '변화 없음'으로 거부한다.
+            # build_editor() 는 밀도 lock 경로에서 이미 auto() 된 편집기를 돌려준다.
+            if rebuild or local: candidate.auto()
+            m2=candidate.metrics(); h=digest(candidate.grid)
             event.update({'candidate_metrics':m2,'changed_tiles':int((candidate.grid!=e.grid).sum()),'map':h})
             if h==digest(e.grid) or h in seen: raise ValueError('unchanged or repeated tile state')
             seen.add(h)
