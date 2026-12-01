@@ -64,15 +64,20 @@ class SourceGraph:
     """Raster edge evidence built from ordered raw OSM way geometry.
     `named` keys are the existing catalog IDs. Graph is immutable after build.
     Coincident raster nodes do not prove a real grade-separated intersection.
+    `chains` keeps each ordered source cell sequence so an audit can recognise a
+    real mapped road under the 1-cell jitter between this rasteriser and the map's
+    own line drawing (build.line_mask + centre-line thinning).
     """
     def __init__(self,shape):
         self.shape=tuple(shape); self.edges=np.zeros(shape,np.uint8); self.named={}
+        self.chains=[]; self._chain_index={}
     def add_path(self,path,ident=None):
         arr=None
         if ident is not None:
             key=str(ident)
             if key not in self.named: self.named[key]=np.zeros(self.shape,np.uint8)
             arr=self.named[key]
+        seq=[]
         for p,q in zip(path,path[1:]):
             if not inmap(p,self.shape) or not inmap(q,self.shape): continue
             if p==q: continue
@@ -80,6 +85,12 @@ class SourceGraph:
             for target in (self.edges,arr):
                 if target is None: continue
                 target[p]|=1<<k; target[q]|=1<<((k+2)%4)
+            if not seq: seq.append(p)
+            seq.append(q)
+        if len(seq)>=2:
+            cid=len(self.chains); self.chains.append(tuple(seq))
+            index=self._chain_index
+            for p in seq: index.setdefault(p,set()).add(cid)
     def add_geometry(self,g,ident=None):
         if g is None or g.is_empty: return
         if g.geom_type not in ('LineString','LinearRing'):
@@ -98,6 +109,26 @@ class SourceGraph:
                 ps=[(p[0]+dy,p[1]+dx) for p in path]
                 if not all(inmap(p,self.shape) for p in ps): continue
                 if all(int(arr[a]) & (1<<DIRS.index((b[0]-a[0],b[1]-a[1]))) for a,b in zip(ps,ps[1:])): return True
+        return False
+    def follows(self,path,shift=1,tolerance=1):
+        """AUDIT ONLY: the tiles follow ONE real way's ordered cell chain within
+        `tolerance` cells (raster jitter of the map's own line drawing).
+        Two different ways are never combined and the order must stay monotone, so a
+        lateral rung between two parallel roads is still no evidence: its cells leave
+        either road's chain beyond the jitter and no monotone match of one chain covers
+        them. Never used to construct or commit a path."""
+        if len(path)<2 or not self.chains: return False
+        for dy in range(-shift,shift+1):
+            for dx in range(-shift,shift+1):
+                ps=[(p[0]+dy,p[1]+dx) for p in path]
+                if not all(inmap(p,self.shape) for p in ps): continue
+                for seq in (ps,ps[::-1]):   # a source way is walked in either direction
+                    candidates=set(); c0=seq[0]
+                    for oy in range(-tolerance,tolerance+1):
+                        for ox in range(-tolerance,tolerance+1):
+                            candidates|=self._chain_index.get((c0[0]+oy,c0[1]+ox),set())
+                    for cid in sorted(candidates):
+                        if chain_matches(seq,self.chains[cid],tolerance): return True
         return False
 
 
@@ -122,6 +153,22 @@ def build_evidence(groups,rest,frame,geom,shape=(500,500)):
     graph.edges.flags.writeable=False
     for arr in graph.named.values(): arr.flags.writeable=False
     return graph
+
+
+def chain_matches(path,chain,tolerance=1):
+    """Monotone alignment of a tile path with one ordered source chain.
+    A path cell may sit up to `tolerance` cells from the chain cell it matches (map
+    rasteriser vs source rasteriser), but the matched indices must advance and cover
+    at least half the path length, so one junction cell or a short sideways hop
+    cannot explain a run."""
+    i=0; first=None; last=None
+    for p in path:
+        while i<len(chain) and max(abs(chain[i][0]-p[0]),abs(chain[i][1]-p[1]))>tolerance: i+=1
+        if i>=len(chain): return False
+        if first is None: first=i
+        last=i
+    if first is None or last is None: return False
+    return (last-first+1)>=max(1,(len(path)+1)//2)
 
 
 def source(ed):
@@ -455,7 +502,7 @@ def shortcut_audit(ed):
         if len(path)<2 or any(ring[p] or border(p,r.shape) for p in path): return
         key=min(tuple(path),tuple(path[::-1]))
         if key in found: return
-        mapped=g.has_path(path,shift=1)
+        mapped=g.has_path(path,shift=1) or g.follows(path,shift=1,tolerance=1)
         found[key]={'kind':kind,'mapped':bool(mapped),'tiles':len(path)-1,'bbox':bbox(path),'path':[ptxy(p) for p in path]}
     for y,x in zip(*np.where(r&(deg>=3))):
         j=int(y),int(x); ns=[q for _,q in neighbors(j,r.shape) if r[q]]

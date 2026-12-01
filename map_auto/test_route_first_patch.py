@@ -78,6 +78,36 @@ class RouteFirstTests(unittest.TestCase):
     def test_true_perpendicular_T_is_not_hook(self):
         e=Fixture(); e.draw((0,23),(69,23)); e.draw((30,0),(30,23)); e.source((0,23),(69,23)); e.source((30,0),(30,23))
         self.assertEqual(rc.audit(e)['unsupported_short_links'],0)
+    def test_raster_jitter_of_mapped_road_is_evidence(self):
+        # Real sample: 서울 한글비석로 (OSM way 481576483, tile area x236-241 y246-249).
+        # The map's own line drawing (build.line_mask + centre-line thinning) rasterises it
+        # one cell off this module's ordered source raster, so the exact edge test fails and
+        # the audit reported a real road as an invented short link. A 1-cell, ordered,
+        # single-way alignment must count as evidence.
+        e=Fixture((260,260))
+        e.continuity_source.add_path([(247,236),(247,237),(247,238),(248,238),(248,239)])
+        tiles=[(247,236),(247,237),(247,238),(247,239),(248,239)]
+        self.assertFalse(e.continuity_source.has_path(tiles,shift=1))
+        self.assertTrue(e.continuity_source.follows(tiles,shift=1,tolerance=1))
+        self.assertTrue(e.continuity_source.follows(tiles[::-1],shift=1,tolerance=1))
+    def test_jittered_mapped_hook_is_not_unsupported(self):
+        e=Fixture(); e.draw((0,20),(30,20)); e.draw((0,23),(69,23)); e.draw((30,20),(30,23)); e.draw((10,20),(10,23))
+        e.source((0,20),(69,20)); e.source((0,23),(69,23)); e.source((10,20),(10,23))
+        self.assertEqual(rc.audit(e)['unsupported_short_links'],1)
+        # Same corridor with the real way's own raster, 1 cell off the map's cells.
+        for a,z in [((30,20),(31,21)),((31,21),(31,22)),((31,22),(30,23))]:
+            e.continuity_source.add_path(rc.digital_line(a,z))
+        audit=rc.audit(e); self.assertEqual(audit['unsupported_short_links'],0); self.assertGreater(audit['mapped_short_links'],0)
+    def test_jitter_does_not_excuse_a_side_rung(self):
+        # Two parallel mapped roads, a short rung with no source under it, and a jittered
+        # real chain elsewhere: the rung must still be reported as unsupported.
+        e=Fixture(); e.draw((0,20),(69,20)); e.draw((0,23),(69,23)); e.draw((30,20),(30,23))
+        e.source((0,20),(69,20)); e.source((0,23),(69,23))
+        for a,z in [((50,20),(51,21)),((51,21),(51,22)),((51,22),(50,23))]:
+            e.continuity_source.add_path(rc.digital_line(a,z))
+        rung=[(30,20),(30,21),(30,22),(30,23)]
+        self.assertFalse(e.continuity_source.follows(rung,shift=1,tolerance=1))
+        self.assertEqual(rc.audit(e)['unsupported_short_links'],1)
     def test_prune_protects_selected_main_and_long_ends(self):
         e=Fixture(); e.draw((0,20),(69,20)); e.draw((30,20),(30,23)); e.draw((40,20),(40,32)); e.select('protected',[(30,20),(30,23)])
         self.assertEqual(rc.prune(e),[]); self.assertTrue(e.grid[30,23]); self.assertTrue(e.grid[40,32]); self.assertEqual(len(rc.bad_ends(e)),2)
