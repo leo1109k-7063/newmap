@@ -8,11 +8,20 @@ import ai_agent as ai
 import build as b
 import prepare_v2 as prep
 from prepare_v2 import prepare_city
-from edit_engine import Editor, roads, water
+from edit_engine import Editor as LegacyEditor, roads, water
+import road_continuity_v1 as rc
+# ROUTE_FIRST_V1: use a dedicated subclass, preserving legacy editor and tests.
+class RouteFirstEditor(LegacyEditor):
+    pass
+rc.install(RouteFirstEditor)
+Editor=RouteFirstEditor
 
 VERSION='2.2.2'
-RULES=ai.RULES.replace('all retained rivers must be logically connected (including river cells under roads)','retained rivers must be connected within each actual water system; independently mapped systems may remain separate').replace('not invented straight links','short land-only abstract links up to 8 off-source cells are allowed where necessary')+' Every bridge (81) must be joined to a road on both banks; a bridge hanging over water is a hard error, not a style note. Every road end that stops within 6 cells of another road on plain dry land has been joined, and ramp rings or small loops have been reduced to one simple crossing, so a remaining loop is a large block, not a defect. The road network is thinned to one-cell centre lines and its density is locked to the fixed 3.75-4.25% band; do not request a thicker line or a denser/sparser network. Airport footprint must stay >=5 tiles from every edge; all airports and ports must touch the road network. Map size fixed 25km. No forced river links between independent systems. Every road tile (8/81/82) must form ONE four-neighbor network. Every road must end at a junction, the map frame, or an airport, port or pier boundary: an end left in open ground is cut back to the junction it came from by an automatic pass, so a dangling branch is not a defect to report and must not be requested back. A road is never drawn through an airport, port or pier; where a road ran into a facility from both sides it is taken around the facility one-cell outer ring instead, so the 40x16/16x40 airport rectangle and every port and pier footprint stay exactly as they are. metrics.open_road_ends and metrics.facility_detour.unresolved must both be 0 before any approval; an error named 허용되지 않은 막다른 도로 끝 or 공항·항구 관통 도로 is a hard error. A road that stops at an airport, port or pier boundary is that facility access road: the spec requires every airport and port to touch the road network, so such a road is correct and is never a crossing and never a defect. A crossing exists only when one road reaches the same facility on two opposite sides; metrics.facility_crossings lists exactly those pairs, so an empty list means there is none. prune_ends and route_facilities are automatic repair steps that change nothing when nothing is wrong: never request them when metrics shows open_road_ends 0 or facility_crossings empty, and never withhold approval for a facility access road. connect_roads and connect_component link separate road parts along real mapped roads of any drivable class (long real-road connections are allowed, at most 8 invented off-source cells); they never invent a long straight road. A road may also be one network and still stop short of the road it heads into: an automatic open-end pass joins each such end along the same mapped roads (up to 16 tiles, and past 6 tiles only when the connector keeps the stopped road own direction), so do not report a dangling end as a defect while mapped road evidence exists for it; frame exits stay open. Never repeat a command that changed no tile and never re-review an identical map: analyze why it failed and use a different tool or a different named road.'
+RULES=ai.RULES.replace('all retained rivers must be logically connected (including river cells under roads)','retained rivers must be connected within each actual water system; independently mapped systems may remain separate').replace('not invented straight links','short land-only abstract links up to 8 off-source cells are allowed where necessary')+' Every bridge (81) must be joined to a road on both banks; a bridge hanging over water is a hard error, not a style note. Only source-backed or forward-directional end repairs are allowed. Short lateral links and ramp rings must not be used to hide missing route sections. The road network is thinned to one-cell centre lines and its density is locked to the fixed 3.75-4.25% band; do not request a thicker line or a denser/sparser network. Airport footprint must stay >=5 tiles from every edge; all airports and ports must touch the road network. Map size fixed 25km. No forced river links between independent systems. Every road tile (8/81/82) must form ONE four-neighbor network. Every road must end at a junction, the map frame, or an airport, port or pier boundary: an end left in open ground is a hard defect unless it is an unselected short raster spur that can safely be removed. Restore important named routes instead of cutting them back. A road is never drawn through an airport, port or pier; where a road ran into a facility from both sides it is taken around the facility one-cell outer ring instead, so the 40x16/16x40 airport rectangle and every port and pier footprint stay exactly as they are. metrics.open_road_ends and metrics.facility_detour.unresolved must both be 0 before any approval; an error named 허용되지 않은 막다른 도로 끝 or 공항·항구 관통 도로 is a hard error. A road that stops at an airport, port or pier boundary is that facility access road: the spec requires every airport and port to touch the road network, so such a road is correct and is never a crossing and never a defect. A crossing exists only when one road reaches the same facility on two opposite sides; metrics.facility_crossings lists exactly those pairs, so an empty list means there is none. prune_ends and route_facilities are automatic repair steps that change nothing when nothing is wrong: never request them when metrics shows open_road_ends 0 or facility_crossings empty, and never withhold approval for a facility access road. connect_roads and connect_component link separate road parts along real mapped roads of any drivable class (long real-road connections are allowed, at most 8 invented off-source cells); they never invent a long straight road. A connected network may still have a broken main alignment. Report such defects using road_continuity; frame exits and genuine facility accesses are valid ends. Never repeat a command that changed no tile and never re-review an identical map: analyze why it failed and use a different tool or a different named road.'
 
+# Keep other original rules, but remove the inherited nearest-road obligation.
+RULES=RULES.replace('A road end that stops within 6 cells of another road on dry land must be joined; short raster protrusions are trimmed.', 'A nearby road alone is never evidence that a route should join sideways.')
+RULES=RULES+'\n'+rc.PROMPT
 ai.RULES=RULES
 prep.RULES=RULES
 
@@ -54,6 +63,8 @@ def score(m):
     # Hard errors first, then how many defects sit behind one error string; density is not a
     # universal quality cutoff but it must stay inside the fixed band.
     broken=(m.get('bridges') or {}).get('half_connected',0)+max(0,m['road_components']-1)+sum(x['parts']-1 for x in m['river_gaps'])+len(m['facility_access_missing'])+sum(x['missing_tiles'] for x in m.get('route_gaps',[]))+(len(m.get('short_gap_ends') or []))
+    continuity=m.get('road_continuity') or {}
+    broken+=sum(int(continuity.get(k,0)) for k in ('unsupported_short_links','open_ends','missing_route_runs'))
     return (len(m['errors']),broken,max(0,m['road_fraction']-ai.rp.density_band()[1]))
 
 def review_valid(r):
@@ -76,6 +87,7 @@ def review_metrics(m):
     keep['river_regions']=(m.get('river_regions') or [])[:4]
     counts=m.get('counts') or {}
     keep['counts']={k:counts[k] for k in ('8','81','82','2','3','5','51','6') if k in counts}
+    keep['road_continuity']=m.get('road_continuity',{})
     return keep
 
 def review_history(history):
@@ -115,6 +127,8 @@ def run_city(city,out,rounds=10):
     if set(center['omitted'])&set(center['accepted_landmarks']): static_errors.append('필수 유명 지역 미포함')
     if elev is None: static_errors.append('고도 자료 없음')
     ctx['center_policy']['accepted_facilities']=center['accepted_facilities']
+    # One immutable raw-edge graph per city and final frame; reused by density builds.
+    continuity_source=rc.build_evidence(groups,rest,frame,b.geom)
     def build_editor(p,lock=True):
         # Fixed density: the plan's named roads are trimmed or extended until the repaired
         # map sits inside the same band for every city and every run.
@@ -157,6 +171,8 @@ def run_city(city,out,rounds=10):
                 if geom is not None: footprint|=b.line_mask(geom)
             if footprint.any(): footprints[item['id']]=(footprint,z['name'])
         e.route_footprints=footprints
+        e.continuity_source=continuity_source
+        e.continuity_selected=frozenset(str(x['id']) for x in p['roads'])
         e.frame=frame
         e.details={'airport_details':copy.deepcopy(frame.airport_details),'facility_relocations':copy.deepcopy(frame.facility_relocations),'ports':ports,'source_road_stats':copy.deepcopy(frame.network_stats['roads']),'source_river_stats':copy.deepcopy(frame.network_stats['rivers'])}
         return e
@@ -169,10 +185,11 @@ def run_city(city,out,rounds=10):
         r=report(e,p,m,status,i,review,reason); b.save(out,city,e.grid,r); write(folder/'history.json',history); return r
     def do_review(e,p,m,i,stage,extra=''):
         # Include full map plus localized pair of images for small disconnected regions.
-        regions=m.get('route_gaps',[])[:2]+sorted(m['road_regions'][1:],key=lambda r:r['tiles'])[:3]+m['river_regions'][1:2]
+        cc=m.get('road_continuity',{})
+        regions=cc.get('issues',[])[:2]+cc.get('route_gaps',[])[:2]+m.get('route_gaps',[])[:2]+sorted(m['road_regions'][1:],key=lambda r:r['tiles'])[:3]+m['river_regions'][1:2]
         imgs=[ai.small_image(raw),ai.png(e.grid)]+crop_pair(raw,e.grid,regions)
         schema='{"approved":false,"quality":0,"issues":["specific reason with coordinates/name"],"actions":[{"op":"connect_roads","max_gap":8}]}'
-        prompt=RULES+'\nReview the actual current tile map, not only its plan. Image 1 source OSM, 2 current map, remaining crop pairs annotated with tile coordinates. Score quality 0–100 based on geography, visible road clarity and density, water, facility and playability. If errors nonempty NEVER approve. Use concrete edits only, max 12 actions. Supported actions: connect_roads max_gap 0..8 (links separate road parts along real mapped roads, so it also closes long gaps); close_ends max_span 0..16 (extends a road that stops short of the road it heads into, along real mapped roads only); short_gaps max_gap 0..6 (joins a road end on plain dry land); merge_lanes (folds duplicate parallel carriageways into one line); simplify_loops (turns a small ramp ring into a simple junction); fix_bridges (finishes or removes a bridge that does not reach both banks); prune_ends (automatic; only changes tiles when a road end is left in open ground); route_facilities (automatic; only changes tiles when metrics.facility_crossings lists a road facing a facility from both sides); connect_component point [x,y] or bbox [x0,y0,x1,y1] max_gap 0..8 (targets one isolated part); connect_rivers; facility_access; trim_spur point [x,y] (unsupported short raster spur only); move_airport name, top_left [x,y] (existing airport, unchanged orientation, evidence and 5 tile margin checked); draw_road/draw_river points [[x,y],...] joining existing ends, each span <=32, total <=100; select/drop/width field roads or rivers, id from catalog, width 1..2 roads or 1..20 rivers, banks actual/narrow for rivers. Named road commands apply full named road. No arbitrary coordinates outside evidence. A command that changes no tile is rejected automatically, so never repeat one. If previous edit rejected, propose a different approach. Return only JSON '+schema+'\n'+extra+'\n'+ai.packed({'context':review_context(ctx),'plan':p,'metrics':review_metrics(m),'previous_attempts':review_history(history)})
+        prompt=RULES+'\nReview the actual current tile map, not only its plan. Image 1 source OSM, 2 current map, remaining crop pairs annotated with tile coordinates. Score quality 0–100 based on geography, visible road clarity and density, water, facility and playability. If errors nonempty NEVER approve. Use concrete edits only, max 12 actions. Supported actions: connect_roads max_gap 0..8 (links separate road parts along real mapped roads, so it also closes long gaps); close_ends max_span 0..16 (extends a road that stops short of the road it heads into, along real mapped roads only); short_gaps max_gap 0..6 (joins a road end on plain dry land); merge_lanes (folds duplicate parallel carriageways into one line); simplify_loops (turns a small ramp ring into a simple junction); fix_bridges (finishes or removes a bridge that does not reach both banks); prune_ends (automatic; only changes tiles when a road end is left in open ground); route_facilities (automatic; only changes tiles when metrics.facility_crossings lists a road facing a facility from both sides); connect_component point [x,y] or bbox [x0,y0,x1,y1] max_gap 0..8 (targets one isolated part); connect_rivers; facility_access; trim_spur point [x,y] (unsupported short raster spur only); move_airport name, top_left [x,y] (existing airport, unchanged orientation, evidence and 5 tile margin checked); draw_river points [[x,y],...] joining existing mapped water ends, each span <=32, total <=100; draw_road disabled: choose constrained close_ends, short_gaps, connect_component or select a complete named route; select/drop/width field roads or rivers, id from catalog, width 1..2 roads or 1..20 rivers, banks actual/narrow for rivers. Named road commands apply full named road. No arbitrary coordinates outside evidence. A command that changes no tile is rejected automatically, so never repeat one. If previous edit rejected, propose a different approach. Return only JSON '+schema+'\n'+extra+'\n'+ai.packed({'context':review_context(ctx),'plan':p,'metrics':review_metrics(m),'previous_attempts':review_history(history)})
         r=ai.call(prompt,imgs,stage=stage,max_tokens=3072)
         if not review_valid(r):
             r=ai.call(prompt+'\nPrevious response invalid. Return exact review object with boolean approved, numeric quality, list issues and list actions; not a full plan.',imgs,stage=stage+'_schema_retry',max_tokens=2048)
@@ -231,6 +248,8 @@ def run_city(city,out,rounds=10):
             event.update({'candidate_metrics':m2,'changed_tiles':int((candidate.grid!=e.grid).sum()),'map':h})
             if h==digest(e.grid) or h in seen: raise ValueError('unchanged or repeated tile state')
             seen.add(h)
+            before_cont=m.get('road_continuity',{}); after_cont=m2.get('road_continuity',{})
+            if after_cont.get('unsupported_short_links',0)>before_cont.get('unsupported_short_links',0): raise ValueError('route-first: new lateral shortcut; rolled back')
             if score(m2)[:2]>score(m)[:2]: raise ValueError('hard validation worsened; rolled back')
             # Compare candidate quality before accepting; rollback if visibly worse at same hard score.
             cmp=ai.call('Compare current map (image 1) and candidate (image 2) using reference image 3. '+RULES+' Return JSON {"prefer_candidate":true,"reason":"..."}. Prefer meaningful improvement; if hard metrics improve, do not reject solely for a small aesthetic change. '+ai.packed({'before':m,'after':m2,'actions':actions}),[ai.png(e.grid),ai.png(candidate.grid),ai.small_image(raw)],stage=f'v2_compare_{i}',max_tokens=1800)

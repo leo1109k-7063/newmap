@@ -1,0 +1,137 @@
+"""Deterministic contract tests, no Gemini, OSM network or GitHub credentials."""
+import copy, unittest
+from types import SimpleNamespace
+import numpy as np
+from shapely.geometry import LineString, box
+import road_continuity_v1 as rc
+
+class Fixture:
+    def __init__(self,shape=(70,70)):
+        self.grid=np.zeros(shape,np.uint8); self.terrain=self.grid.copy()
+        self.facility=np.zeros(shape,bool); self.cross=np.zeros(shape,bool); self.connect_cross=self.cross.copy()
+        self.required_road=self.facility.copy(); self.pruned=self.facility.copy(); self.route_footprints={}
+        self.continuity_source=rc.SourceGraph(shape); self.continuity_selected=frozenset(); self.log=[]
+    def draw(self,a,b,code=8):
+        for p in rc.digital_line(a,b): self.grid[p]=code
+    def source(self,a,b,name=None): self.continuity_source.add_path(rc.digital_line(a,b),name)
+    def select(self,name,points):
+        self.continuity_selected=self.continuity_selected|{name}
+        f=np.zeros_like(self.grid,bool)
+        for a,b in zip(points,points[1:]):
+            self.source(a,b,name)
+            for p in rc.digital_line(a,b): f[p]=True
+        self.route_footprints[name]=(f,name)
+
+class RouteFirstTests(unittest.TestCase):
+    def test_staircase_four_connected_and_reversible(self):
+        a,b=(2,3),(12,18); p=rc.digital_line(a,b)
+        self.assertEqual(p,rc.digital_line(b,a)[::-1]); self.assertEqual(p[-1],b)
+        self.assertTrue(all(abs(y-v)+abs(x-u)==1 for (y,x),(v,u) in zip(p,p[1:])))
+    def test_side_link_not_created_even_one_cell(self):
+        e=Fixture(); e.draw((0,20),(25,20)); e.draw((0,22),(69,22))
+        self.assertIsNone(rc.propose(e,(25,20),0,8)); self.assertFalse(e.grid[25,21])
+    def test_forward_real_named_preferred_to_nearby_parallel(self):
+        e=Fixture(); e.draw((0,20),(25,20)); e.draw((0,22),(69,22)); e.draw((40,0),(40,69))
+        e.select('main',[(0,20),(40,20)])
+        c=rc.propose(e,(25,20)); self.assertIsNotNone(c); self.assertEqual(c.kind,'named_source'); self.assertEqual(c.hit,(40,20))
+        self.assertTrue(rc.commit_extension(e,(25,20),c)); self.assertFalse(e.grid[25,21]); self.assertTrue(np.all(e.grid[0:41,20]==8))
+    def test_forward_gap_two_cells(self):
+        e=Fixture(); e.draw((0,20),(25,20)); e.draw((28,0),(28,69))
+        c=rc.propose(e,(25,20),0,8); self.assertEqual(c.hit,(28,20)); self.assertEqual(c.cells,((26,20),(27,20)))
+    def test_virtual_cap_and_no_water_mountain(self):
+        e=Fixture(); e.draw((0,20),(25,20)); e.draw((35,0),(35,69)); self.assertIsNone(rc.propose(e,(25,20),0,99))
+        for t in (1,2,3):
+            e=Fixture(); e.draw((0,20),(25,20)); e.draw((29,0),(29,69)); e.terrain[26:28,:]=t; e.grid[26:28,:]=t
+            self.assertIsNone(rc.propose(e,(25,20),0,8))
+    def test_real_curve_preserved(self):
+        e=Fixture(); e.draw((0,20),(25,20)); e.draw((25,35),(69,35))
+        e.select('bend',[(0,20),(25,20),(25,35),(69,35)])
+        c=rc.propose(e,(25,20)); self.assertIsNotNone(c); self.assertEqual(c.kind,'named_source'); self.assertEqual(c.hit,(25,35))
+    def test_real_long_connector(self):
+        e=Fixture((110,110)); e.draw((0,30),(20,30)); e.draw((76,30),(109,30)); e.source((0,30),(109,30))
+        self.assertEqual(rc.component_count(rc.roads(e.grid)),2)
+        out=rc.connect_components(e); self.assertTrue(out); self.assertEqual(rc.component_count(rc.roads(e.grid)),1); self.assertEqual(out[0]['tiles'],55)
+    def test_corridor_proximity_not_edge_evidence(self):
+        e=Fixture(); e.draw((0,20),(20,20)); e.draw((20,22),(69,22)); e.source((0,20),(20,20)); e.source((20,22),(69,22))
+        rc.connect_components(e,8); self.assertFalse(e.grid[20,21]); self.assertEqual(rc.component_count(rc.roads(e.grid)),2)
+    def test_map_edge_extension(self):
+        e=Fixture(); e.draw((0,20),(64,20)); c=rc.propose(e,(64,20),0,8); self.assertEqual(c.hit,(69,20))
+    def test_facility_end_is_valid(self):
+        e=Fixture(); e.draw((0,20),(25,20)); e.facility[26:36,20:30]=True; e.grid[e.facility]=6
+        self.assertNotIn((25,20),rc.bad_ends(e)); self.assertIsNone(rc.propose(e,(25,20)))
+    def test_fake_rung_audited_and_redundant_removed(self):
+        e=Fixture(); e.draw((0,20),(69,20)); e.draw((0,23),(69,23)); e.draw((10,20),(10,23)); e.draw((40,20),(40,23))
+        e.source((0,20),(69,20)); e.source((0,23),(69,23)); e.source((10,20),(10,23))
+        issues=rc.shortcut_audit(e); bad=[q for q in issues if not q['mapped']]
+        self.assertTrue(any(q['kind']=='parallel_rung' and q['bbox'][1]==40 for q in bad)); self.assertTrue(rc.repair_shortcuts(e)); self.assertFalse(e.grid[40,21]); self.assertEqual(rc.component_count(rc.roads(e.grid)),1)
+    def test_one_cell_rung_detected(self):
+        e=Fixture(); e.draw((0,20),(69,20)); e.draw((0,22),(69,22)); e.draw((30,20),(30,22)); e.source((0,20),(69,20)); e.source((0,22),(69,22))
+        self.assertGreater(rc.audit(e)['unsupported_short_links'],0)
+    def test_hook_detected_not_only_junction_to_junction(self):
+        e=Fixture(); e.draw((0,20),(30,20)); e.draw((0,23),(69,23)); e.draw((30,20),(30,23)); e.draw((10,20),(10,23)); e.source((0,20),(69,20)); e.source((0,23),(69,23)); e.source((10,20),(10,23))
+        bad=[q for q in rc.shortcut_audit(e) if not q['mapped']]
+        self.assertTrue(any(q['kind']=='side_hook' for q in bad)); self.assertTrue(rc.repair_shortcuts(e))
+        self.assertFalse(e.grid[30,21]); self.assertTrue(np.all(e.grid[:,20]==8)); self.assertEqual(rc.component_count(rc.roads(e.grid)),1)
+    def test_real_mapped_cross_not_flagged(self):
+        e=Fixture(); e.draw((0,20),(69,20)); e.draw((0,23),(69,23)); e.draw((30,20),(30,23)); e.source((0,20),(69,20)); e.source((0,23),(69,23)); e.source((30,20),(30,23))
+        self.assertEqual(rc.audit(e)['unsupported_short_links'],0); self.assertGreater(rc.audit(e)['mapped_short_links'],0)
+    def test_true_perpendicular_T_is_not_hook(self):
+        e=Fixture(); e.draw((0,23),(69,23)); e.draw((30,0),(30,23)); e.source((0,23),(69,23)); e.source((30,0),(30,23))
+        self.assertEqual(rc.audit(e)['unsupported_short_links'],0)
+    def test_prune_protects_selected_main_and_long_ends(self):
+        e=Fixture(); e.draw((0,20),(69,20)); e.draw((30,20),(30,23)); e.draw((40,20),(40,32)); e.select('protected',[(30,20),(30,23)])
+        self.assertEqual(rc.prune(e),[]); self.assertTrue(e.grid[30,23]); self.assertTrue(e.grid[40,32]); self.assertEqual(len(rc.bad_ends(e)),2)
+    def test_prune_only_unselected_short_spur(self):
+        e=Fixture(); e.draw((0,20),(69,20)); e.draw((30,20),(30,23)); e.source((0,20),(69,20))
+        self.assertTrue(rc.prune(e)); self.assertFalse(e.grid[30,23]); self.assertEqual(rc.component_count(rc.roads(e.grid)),1)
+    def test_audit_no_pruned_exemption(self):
+        e=Fixture(); e.draw((0,20),(25,20)); e.select('main',[(0,20),(69,20)]); e.pruned[26:,20]=True
+        self.assertGreater(rc.audit(e)['missing_route_runs'],0)
+    def test_terrain_bridge_tunnel_only_real(self):
+        e=Fixture(); e.draw((0,20),(20,20)); e.draw((29,0),(29,69)); e.select('main',[(0,20),(29,20)])
+        e.terrain[22,20]=e.grid[22,20]=3; e.terrain[24,20]=e.grid[24,20]=2; e.connect_cross[24,20]=True
+        c=rc.propose(e,(20,20)); self.assertIsNotNone(c); rc.commit_extension(e,(20,20),c)
+        self.assertEqual(e.grid[22,20],82); self.assertEqual(e.grid[24,20],81); self.assertEqual(e.grid[23,20],8)
+    def test_source_build_filters_and_clips(self):
+        frame=SimpleNamespace(domain=box(0,0,70,70)); make=lambda pts,t:{'tags':{'highway':'primary',**t},'geom':LineString(pts)}
+        src=make([(-10,20),(80,20)],{}); no=make([(30,0),(30,69)],{'access':'private'})
+        g=rc.build_evidence({'D1':{'kind':'road','elements':[(src,False)]}},[no],frame,lambda e,f:e['geom'],(70,70))
+        self.assertTrue(g.has_path([(20,20),(20,21)])); self.assertFalse(g.has_path([(20,30),(21,30)])); self.assertFalse(g.edges.flags.writeable)
+    def test_no_source_is_not_approval(self):
+        e=Fixture(); e.draw((0,20),(69,20)); self.assertFalse(rc.audit(e)['source_edges_available'])
+
+    def test_uncatalogued_actual_connectors_available(self):
+        frame=SimpleNamespace(domain=box(0,0,70,70),network_source_elements=[{'id':100,'type':'way','tags':{'highway':'unclassified'},'geom':LineString([(20,0),(20,69)])}])
+        g=rc.build_evidence({},[],frame,lambda e,f:e['geom'],(70,70))
+        self.assertTrue(g.has_path([(20,20),(21,20)]))
+    def test_repair_rung_does_not_delete_selected_axes(self):
+        e=Fixture(); e.draw((0,20),(69,20)); e.draw((0,22),(69,22)); e.draw((10,20),(10,22)); e.draw((40,20),(40,22))
+        e.select('A',[(0,20),(69,20)]); e.select('B',[(0,22),(69,22)]); e.source((10,20),(10,22))
+        self.assertTrue(rc.repair_shortcuts(e)); self.assertFalse(e.grid[40,21]); self.assertTrue(np.all(e.grid[:,20]==8)); self.assertTrue(np.all(e.grid[:,22]==8))
+    def test_commit_rejects_noncontiguous_forged_path(self):
+        e=Fixture(); e.draw((0,20),(25,20)); before=e.grid.copy()
+        self.assertFalse(rc.commit_extension(e,(25,20),rc.Extension(((25,23),),(25,24),'virtual')))
+        np.testing.assert_array_equal(before,e.grid)
+    def test_adapter_no_source_cannot_pass_and_direct_draw_blocked(self):
+        class Stub(Fixture):
+            def clone(self): return copy.copy(self)
+            def auto(self): return self
+            def metrics(self): return {'errors':[]}
+            def local(self,action): self.draw((30,20),(30,23)); return self
+            link_components=close_open_ends=close_short_gaps=short_gap_ends=extend_ends=prune_dead_ends=trim_short_stubs=lambda self,*a,**k:None
+        rc.install(Stub)
+        e=Stub(); e.draw((0,20),(69,20)); e.draw((0,23),(69,23))
+        self.assertTrue(e.metrics()['errors'])
+        e.source((0,20),(69,20)); e.source((0,23),(69,23)); before=e.grid.copy()
+        with self.assertRaises(ValueError): e.local({'op':'draw_road'})
+        with self.assertRaises(ValueError): e.local({'op':'other'})
+        np.testing.assert_array_equal(before,e.grid)
+        z=e.clone(); z.grid[0,20]=0; self.assertEqual(e.grid[0,20],8)
+
+    def test_diagonal_touch_requires_source_edge(self):
+        e=Fixture(); e.grid[20,20]=8; e.grid[21,21]=8
+        self.assertEqual(rc.diagonal_repair(e),0)
+        e.source((20,20),(21,21)); self.assertEqual(rc.diagonal_repair(e),1)
+        self.assertEqual(rc.component_count(rc.roads(e.grid)),1)
+
+if __name__=='__main__': unittest.main(verbosity=2)

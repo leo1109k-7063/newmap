@@ -3,7 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 import numpy as np
-from shapely.geometry import Point
+from shapely.geometry import Point, LineString
 import build as b
 import run_v2 as v
 import publish_site as pub
@@ -58,20 +58,35 @@ class EditTests(unittest.TestCase):
             with patch.object(v,'prepare_city',return_value=prep),patch.object(v.ai,'call',side_effect=[review,audit]): self.assertTrue(v.run_city({'code':'TEST','name':'Test'},out,0))
             data=json.loads((out/'TEST.json').read_text());self.assertEqual(data['status'],'AI_APPROVED');self.assertEqual(data['round'],0)
     def test_actual_revision_and_rollback(self):
+        # Route-first adaptation. The old fixture was one 190-cell run that stopped in open
+        # ground at x=199, and its accepted edit was draw_road over the one mapped cell at
+        # x=200. Both relied on behaviour this patch removes on purpose: an open end in a
+        # field was not a defect, and draw_road could paint arbitrary coordinates. Now a
+        # road must end at a junction, the frame or a facility, and draw_road is refused, so
+        # the fixture runs frame to frame and the accepted edit is a real constrained command
+        # (trim_spur) that no automatic pass is allowed to make: the 5-cell unselected spur is
+        # longer than route-first prune (<=4) and trim_short_stubs (3) may cut. The test still
+        # checks the same runner behaviour: a refused transaction is rolled back, the next
+        # legal one is applied, and the run approves at round 2 with the edited tile count.
         with tempfile.TemporaryDirectory() as d:
             out=Path(d);folder=out/'TEST-ai';folder.mkdir();f=b.Frame(37.5,126.9,25);f.v2=True;f.relocatable_facilities={}
             ctx={'catalog':{'road':[],'river':[]},'center_policy':{}};plan={'roads':[],'rivers':[],'airports':[]};center={'omitted':[],'accepted_landmarks':[],'accepted_facilities':[],'original_center':[37.5,126.9],'final_center':[37.5,126.9],'shift_km':0,'main_river_guards':[]}
-            g=base();g[100,10:200]=8
-            source=g==8;source[100,200]=True
+            g=base();g[100,0:500]=8;g[95:100,250]=8   # frame-to-frame main road plus a 5-cell spur
+            source=g==8;source[95:100,250]=False      # the spur is not mapped road evidence
+            # Route-first needs the raw road edges: without source evidence a map with roads
+            # cannot be approved at all, so the same frame-to-frame line is supplied as OSM
+            # geometry (tile coordinates) exactly as the real pipeline does.
+            road={'type':'way','id':1,'tags':{'highway':'primary','_ai_width':1},'g':LineString([(0,100),(499,100)])}
+            f.network_source_elements=[road]
             def fake_build(frame,*a):
                 frame.facility_unresolved=[];frame.airport_details=[];frame.facility_relocations=[];frame.network_stats={'roads':{},'rivers':{}};frame.road_source=source;frame.road_candidate_corridor=source
                 return g.copy(),[],0,[],[],base()
             raw=v.ai.png(base());prep=(f,center,{}, {},[],np.zeros((500,500)),raw,ctx,plan,None,folder)
             reject={'approved':False,'quality':50,'issues':['spur'],'actions':[{'op':'draw_road','points':[[0,0],[499,499]]}]}
-            fix={'approved':False,'quality':50,'issues':['one mapped cell missing'],'actions':[{'op':'draw_road','points':[[199,100],[200,100]]}]}
+            fix={'approved':False,'quality':50,'issues':['unmapped 5-cell spur'],'actions':[{'op':'trim_spur','point':[250,95]}]}
             review={'approved':True,'quality':90,'issues':[],'actions':[]};audit={'approved':True,'quality':90,'issues':[]}
-            with patch.object(v,'prepare_city',return_value=prep),patch.object(v.b,'build',side_effect=fake_build),patch.object(v.ai,'call',side_effect=[reject,fix,{'prefer_candidate':True},review,audit]): self.assertTrue(v.run_city({'code':'TEST','name':'Test'},out,2))
-            data=json.loads((out/'TEST.json').read_text());history=json.loads((folder/'history.json').read_text());self.assertEqual(data['status'],'AI_APPROVED');self.assertEqual(data['round'],2);self.assertFalse(history[0]['transaction']['accepted']);self.assertTrue(history[1]['transaction']['accepted']);self.assertEqual(data['metrics']['counts']['8'],191)
+            with patch.object(v,'prepare_city',return_value=prep),patch.object(v.b,'build',side_effect=fake_build),patch.object(v.b,'geom',side_effect=lambda e,frame:e['g']),patch.object(v.ai,'call',side_effect=[reject,fix,{'prefer_candidate':True},review,audit]): self.assertTrue(v.run_city({'code':'TEST','name':'Test'},out,2))
+            data=json.loads((out/'TEST.json').read_text());history=json.loads((folder/'history.json').read_text());self.assertEqual(data['status'],'AI_APPROVED');self.assertEqual(data['round'],2);self.assertFalse(history[0]['transaction']['accepted']);self.assertIn('draw_road disabled',history[0]['transaction']['reason']);self.assertTrue(history[1]['transaction']['accepted']);self.assertEqual(data['metrics']['counts']['8'],500);self.assertTrue(data['metrics']['road_continuity']['source_edges_available'])
     def test_move_airport_guard(self):
         g=base();g[100:116,5:45]=6;f=b.Frame(37.5,126.9,25);f.airport_relocation_names={'A'};e=Editor(g,base(),f,[[5,100,40,16]]);e.frame=f
         rec=b.relocation_record(f,'A','airport',Point(-20,108),Point(25,108));rec.update({'rectangle':[5,100,40,16],'relocated':True});e.details={'airport_details':[rec],'facility_relocations':[rec.copy()]}
