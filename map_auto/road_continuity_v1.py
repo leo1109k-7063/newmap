@@ -27,6 +27,12 @@ MAX_NAMEFIX = 96        # 한 번의 보정으로 새로 칠할 수 있는 최�
 CROSS_RADIUS = 1        # 수역 횡단 근거(교량/횡단 셀)를 인정하는 탐색 반경(타일)
 NAME_TOLERANCE = 1      # 지도 래스터화와 원자료 래스터화의 측정된 1칸 지터
 MIN_NAME_RUN = 2        # 계획 밖 구간으로 인정하는 최소 실제 구간(타일)
+# 5차: 세선화 뒤 재연결. thin_to_centerline 이 중심선을 1칸 옮기면 원자료 edge 와 지도 도로가
+# 1칸 어긋나 exact edge BFS(has_path)가 막힌다. 한 번의 평행이동(±1칸)으로 정렬되는 실제
+# way edge 열만 근거로 인정한다 — 검출기 follows(tolerance=1)와 같은 기준이고, 근거 없는
+# 옆 연결은 여전히 만들 수 없다(원자료에 edge 가 없으면 정렬해도 없다).
+JITTER_STEPS = 32       # 1칸 지터 정렬로 잇는 경로의 최대 길이(짧은 틈·터널 입구 중심)
+JITTER_OFFSETS = tuple((dy, dx) for dy in (0, 1, -1) for dx in (0, 1, -1) if (dy, dx) != (0, 0))
 LINK_CLASSES = frozenset({'motorway_link','trunk_link','primary_link','secondary_link','tertiary_link','service'})
 # Only straight dry-land abstractions may use unrecorded edges. Actual roads
 # can curve; source-backed paths require a sequence of edges, not a union mask.
@@ -38,6 +44,18 @@ PROMPT = '''Route continuity is a HARD condition, not a density trick. Preserve 
 
 
 def roads(g): return np.isin(g, ROAD)
+
+def shifted(arr, off):
+    """평행이동 사본: out[p] = arr[p-off]. 방향 비트는 평행이동으로 바뀌지 않는다.
+    지도 래스터와 원자료 래스터의 1칸 어긋남을 '하나의 일정한 이동'으로만 보정하기 위한 것이라,
+    경로 일부만 옮겨 원자료에 없는 연결을 만들 수 없다."""
+    dy, dx = int(off[0]), int(off[1])
+    if not dy and not dx: return arr
+    H, W = arr.shape
+    out = np.zeros_like(arr)
+    out[max(0, dy):H + min(0, dy), max(0, dx):W + min(0, dx)] = \
+        arr[max(0, -dy):H + min(0, -dy), max(0, -dx):W + min(0, -dx)]
+    return out
 def inmap(p, shape): return 0 <= p[0] < shape[0] and 0 <= p[1] < shape[1]
 def border(p, shape): return p[0] in (0,shape[0]-1) or p[1] in (0,shape[1]-1)
 def neighbors(p, shape):
@@ -284,6 +302,32 @@ def legal(ed,p,real):
 
 def touch_roads(r,p,ignore): return [q for _,q in neighbors(p,r.shape) if r[q] and q not in ignore]
 
+
+def source_heading(ed,p):
+    """82(터널) 막다른 끝의 방향 근거. 지도 stub 이 4칸 미만이라 heading() 이 방향을 못 내는
+    경우가 흔하다(산 입구가 짧게 잘린 결과). 그 셀을 지나는 실제 way 의 순서 있는 셀 중 아직
+    지도에 없는 셀로 이어지는 방향만 후보로 삼고, 후보가 정확히 하나일 때만 그 방향을 쓴다.
+    원자료 도로가 산속으로 계속되는데도 지도가 산 3에서 멈추던 부분을 여기서 푼다.
+    근거(한 way 의 연속 셀 + edge)가 없으면 방향을 만들지 않는다."""
+    if int(ed.grid[p])!=82: return None,None
+    g=source(ed); r=roads(ed.grid); found={}
+    for cid in sorted(g._chain_index.get(tuple(p),())):
+        seq=g.chains[cid]
+        for i,z in enumerate(seq):
+            if z!=tuple(p): continue
+            for j in (i+1,i-1):
+                if not 0<=j<len(seq): continue
+                q=seq[j]
+                if abs(q[0]-p[0])+abs(q[1]-p[1])!=1: continue
+                if r[q] or not legal(ed,q,True): continue
+                found[(q[0]-p[0],q[1]-p[1])]=q
+    if len(found)!=1: return None,None
+    (dy,dx),q=next(iter(found.items()))
+    v=unit(np.array([dy,dx],float))
+    # 지도 쪽 stub(있으면)을 chain 으로 돌려준다. 없으면 시작 셀만.
+    chain=walk(r,p,limit=WINDOW)
+    return v,chain
+
 @dataclass(frozen=True)
 class Extension:
     cells: tuple  # new cells only
@@ -291,6 +335,7 @@ class Extension:
     kind: str
     route: str|None=None
     evidence: tuple|None=None   # 문제 B: 보정 근거가 된 한 way 의 순서 있는 셀 슬라이스
+    offset: tuple=(0,0)         # 5차: 원자료 edge 를 정렬한 평행이동(0,0 이면 정확 일치)
 
 
 def route_matches(ed,chain,graph):
@@ -543,6 +588,8 @@ def propose(ed,start,max_source=MAX_SOURCE,max_virtual=MAX_VIRTUAL):
     r=roads(ed.grid); ring=facility_ring(ed)
     if border(start,r.shape) or ring[start]: return None
     v,chain=heading(r,start)
+    if v is None:
+        v,chain=source_heading(ed,start)
     if v is None: return None
     g=source(ed)
     if max_source>0:
@@ -551,6 +598,13 @@ def propose(ed,start,max_source=MAX_SOURCE,max_virtual=MAX_VIRTUAL):
             if candidate: return candidate
         candidate=source_extension(ed,start,v,chain,g,max_source,ring,g.edges)
         if candidate: return candidate
+        # 5차: exact edge 로 출발조차 못 한 경우(1칸 래스터 지터), 같은 way edge 열을 한 번의
+        # 평행이동으로 정렬해 다시 본다. 짧은 틈만, 그리고 실제 edge 만 따라간다.
+        for off in JITTER_OFFSETS:
+            candidate=source_extension(ed,start,v,chain,g,min(max_source,JITTER_STEPS),ring,
+                                       shifted(g.edges,off))
+            if candidate: return Extension(candidate.cells,candidate.hit,candidate.kind,candidate.route,
+                                           candidate.evidence,off)
     # 같은 이름 본선의 실제 구간(계획 밖 포함)을 먼저 시도하고, 그 다음에야 가상 연장.
     candidate=name_repair(ed,start,v,g,ring,max_source)
     if candidate: return candidate
@@ -584,6 +638,9 @@ def commit_extension(ed,start,candidate):
     if any(not legal(ed,p,real) for p in candidate.cells): return False
     if real:
         ok=source(ed).has_path(path)
+        if not ok and getattr(candidate,'offset',(0,0))!=(0,0):
+            # 5차: 하나의 평행이동으로 정렬되는 실제 edge 열인지 검증(경로 일부만 옮기는 것은 불가).
+            ok=source(ed).has_path(path,shift=1)
         if not ok and candidate.evidence:
             # 1칸 지터: 같은 way 의 순서 있는 셀에 단조 대응할 때만 실제 edge 근거로 인정한다.
             ok=chain_matches(path,candidate.evidence,NAME_TOLERANCE)
@@ -647,13 +704,46 @@ def diagonal_repair(ed,max_tiles=64):
 
 def component_count(r): return int(nd.label(r,structure=CROSS)[1])
 
+
+def _edge_link(ed,arr,root,goals,r,limit):
+    """root 도로에서 출발해 `arr` 의 실제 edge 만 따라 goal 컴포넌트에 닿는 최단 경로.
+    limit 은 이 탐색의 최대 걸음 수다(정확 edge 는 깊게, 1칸 지터 정렬은 짧게).
+    """
+    shape=r.shape
+    frontier=root&(arr!=0)&nd.binary_dilation(~root,structure=CROSS)
+    seeds=[(int(y),int(x)) for y,x in zip(*np.where(frontier))]
+    if not seeds: return None
+    q=deque(seeds); parent={p:None for p in seeds}; depth={p:0 for p in seeds}
+    while q:
+        p=q.popleft(); d=depth[p]
+        if d>=limit: continue
+        for k,z in neighbors(p,shape):
+            if z in parent or not (int(arr[p])&(1<<k)) or root[z]: continue
+            if not r[z] and not legal(ed,z,True): continue
+            if r[z] and not goals[z]: continue
+            parent[z]=p; depth[z]=d+1
+            if goals[z]:
+                path=[]; cur=z
+                while cur is not None: path.append(cur); cur=parent[cur]
+                return path[::-1]
+            q.append(z)
+    return None
+
+
 def connect_components(ed,max_gap=8,target=None):
     """Search actual ordered raster edges, never a distance-dilated corridor.
-    Long real links are allowed; short off-source links are endpoint-forward
-    only. Preserve every component for review instead of joining sideways.
+    Exact edges first; when the map's thinned centre line sits one cell off the raw
+    raster, the same edge set is retried under ONE uniform translation (JITTER_OFFSETS).
+    The translation cannot invent an edge: a gap in the raw source stays a gap. Long
+    real links are allowed; short off-source links are endpoint-forward only.
+    Preserve every component for review instead of joining sideways.
     """
     g=source(ed); done=[]
     if hasattr(ed,'cross'): ed.cross_evidence=(ed.cross|ed.connect_cross).copy()
+    shifted_cache={}
+    def arr_for(off):
+        if off not in shifted_cache: shifted_cache[off]=shifted(g.edges,off)
+        return shifted_cache[off]
     for _ in range(40):
         r=roads(ed.grid); lab,n=nd.label(r,structure=CROSS)
         if n<=1: break
@@ -661,29 +751,22 @@ def connect_components(ed,max_gap=8,target=None):
         goals=r&~root
         if target is not None: goals &= np.asarray(target,dtype=bool)
         if not goals.any(): break
-        frontier=root&(g.edges!=0)&nd.binary_dilation(~root,structure=CROSS)
-        seeds=[(int(y),int(x)) for y,x in zip(*np.where(frontier))]
-        q=deque(seeds); parent={p:None for p in seeds}; depth={p:0 for p in seeds}; hit=None
-        while q and hit is None:
-            p=q.popleft(); d=depth[p]
-            if d>=900: continue
-            for k,z in neighbors(p,r.shape):
-                if z in parent or not (int(g.edges[p])&(1<<k)) or root[z]: continue
-                if not r[z] and not legal(ed,z,True): continue
-                if r[z] and not goals[z]: continue
-                parent[z]=p; depth[z]=d+1
-                if goals[z]: hit=z; break
-                q.append(z)
-        if hit is None: break
-        path=[]; p=hit
-        while p is not None: path.append(p); p=parent[p]
-        path=path[::-1]; cells=[p for p in path if not r[p]]
+        found=None
+        for off in ((0,0),)+JITTER_OFFSETS:
+            limit=900 if off==(0,0) else JITTER_STEPS
+            path=_edge_link(ed,arr_for(off),root,goals,r,limit)
+            if not path: continue
+            if off!=(0,0) and not g.has_path(path,shift=1): continue
+            found=(off,path); break
+        if not found: break
+        off,path=found; cells=[p for p in path if not r[p]]
         if not cells: break
         saved=snapshot(ed); bad=bridge_bad(ed)
         paint(ed,cells)
         if component_count(roads(ed.grid))>=n or bridge_bad(ed)>bad:
             restore(ed,saved); break
-        done.append({'kind':'source_graph','tiles':len(cells),'from':ptxy(path[0]),'to':ptxy(path[-1])})
+        done.append({'kind':'source_graph' if off==(0,0) else 'source_graph_jitter','tiles':len(cells),
+                     'offset':list(off),'from':ptxy(path[0]),'to':ptxy(path[-1])})
     # Recover only an actual forward gap. Targeted requests may not touch a
     # different island; use the separate whole-route selection if unresolved.
     if component_count(roads(ed.grid))>1 and target is None and max_gap:
@@ -783,18 +866,30 @@ def erase(ed,cells):
 
 
 def prune(ed,max_tiles=None,min_length=1):
-    """Only unselected, short dry stubs. Long main-route ends stay unresolved."""
+    """Only unselected, short dry stubs. Long main-route ends stay unresolved.
+    세선화가 남긴 고립 1칸(deg 0)은 어떤 재연결로도 이을 수 없고 TEST_PLAN 이 금지하는
+    '고립된 단일 셀'이므로, 근거 보호(선택 footprint·계획 보정) 밖일 때만 지운다.
+    """
     cap=64 if max_tiles is None else max(0,int(max_tiles)); done=[]; used=0
     ring=facility_ring(ed)
+    removed=[]; kept=[]
     for p in bad_ends(ed):
         r=roads(ed.grid); deg=degrees(r)
-        if not r[p] or deg[p]!=1: continue
+        if not r[p]: continue
+        if deg[p]==0:
+            if (ed.terrain[p]!=0 and ed.grid[p]!=82) or ring[p]: continue
+            if selected_support(ed,[p]): kept.append(p); continue
+            erase(ed,[p]); removed.append(p); continue
+        if deg[p]!=1: continue
         chain=walk(r,p,limit=5)
         cells=chain[:-1]
         if not min_length<=len(cells)<=4 or deg[chain[-1]]<3 or used+len(cells)>cap: continue
         if any(ed.grid[q]!=8 or ed.terrain[q]!=0 or ring[q] for q in cells) or selected_support(ed,cells): continue
         erase(ed,cells); used+=len(cells); done.append({'from':ptxy(p),'junction':ptxy(chain[-1]),'tiles':len(cells)})
     if done: ed.log.append({'op':'prune_dead_ends','branches':done,'removed':len(done),'tiles':used,'not_pruned':[]})
+    if removed:
+        ed.log.append({'op':'prune_isolated_cells','removed':len(removed),'cells':[ptxy(p) for p in removed],
+                       'kept_selected':[ptxy(p) for p in kept]})
     return done
 
 

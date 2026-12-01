@@ -358,6 +358,36 @@ def road_budget(ctx,rows=None,target=None):
     return max(1,int(round(area*t/max(1.0,mean)))),mean
 
 
+def add_priority(editor,pool,rows):
+    """밀도 하한을 채우기 위해 더할 도로의 순서(5차).
+
+    연결성 가드: 4차 실측에서 add 단계가 연결성 없이 더해 components 57→58, open ends
+    166→174 로 소폭 악화됐다. 검사를 바꾸는 대신, 현재 완성된 편집기의 도로 타일과
+    **실제 원자료 way 셀**을 비교해 이미 도로망에 닿는(거리 1칸 이내) 도로를 먼저 더한다.
+    닿는 도로가 없으면 기존 중요도 순서를 그대로 쓴다. 근거가 없으면 아무것도 더하지 않는다.
+    반환: (정렬된 ID 목록, {'touching':n,'separate':n})
+    """
+    try:
+        from scipy import ndimage as _nd
+        net = np.isin(getattr(editor, 'grid', np.zeros(1)), (8, 81, 82))
+        dist = _nd.distance_transform_edt(~net) if net.any() else None
+    except Exception:
+        dist = None
+    graph = getattr(editor, 'continuity_source', None)
+    named = getattr(graph, 'named', None) if graph is not None else None
+    near, far = [], []
+    for i in pool:
+        d = None
+        if dist is not None and named is not None:
+            arr = named.get(str(i))
+            if arr is not None:
+                ys, xs = np.nonzero(arr)
+                if len(ys): d = float(dist[ys, xs].min())
+        (near if d is not None and d <= 1.0 else far).append(i)
+    key = lambda i: road_priority(rows[i])
+    return sorted(near, key=key, reverse=True) + sorted(far, key=key, reverse=True), {'touching': len(near), 'separate': len(far)}
+
+
 def lock_road_density(plan,ctx,measure,target=None,tol=None,steps=5):
     """Fixed density rule: the road network of every city and run occupies the same band.
     The model chooses which named roads matter; this pass decides how many are kept, whole
@@ -382,6 +412,7 @@ def lock_road_density(plan,ctx,measure,target=None,tol=None,steps=5):
         ids=[x['id'] for x in plan.get('roads',[]) if x.get('id') in rows]
         if not ids and frac>hi: break
         ratio=max(.15,min(2.0,(frac*area)/max(1.0,sum(est[i] for i in ids))))
+        guard=None
         if frac>hi:
             if len(ids)<=1: break
             need=max(1.0,(frac-hi)*area)/ratio
@@ -397,14 +428,20 @@ def lock_road_density(plan,ctx,measure,target=None,tol=None,steps=5):
             have=set(ids); pool=[i for i in rows if i not in have]
             if not pool: break
             need=max(1.0,(lo-frac)*area)/ratio
+            order,guard=add_priority(editor,pool,rows)
             add=[]; got=0.0
-            for i in sorted(pool,key=lambda i:road_priority(rows[i]),reverse=True):
+            for i in order:
                 add.append(i); got+=est[i]
                 if got>=need: break
+            touching=set(order[:guard['touching']])
             for i in add: plan['roads'].append({'id':i,'width':1})
             action='add %d named roads'%len(add)
+            guard={'touching':guard['touching'],'separate':guard['separate'],
+                   'added_touching':sum(1 for i in add if i in touching)}
         editor,metrics=measure(plan)
-        steps_log.append({'action':action,'road_fraction':round(float(metrics.get('road_fraction',0)),5)})
+        step={'action':action,'road_fraction':round(float(metrics.get('road_fraction',0)),5)}
+        if guard: step['connectivity_guard']=guard
+        steps_log.append(step)
     frac=round(float(metrics.get('road_fraction',0)),5)
     info={'target':float(target if target is not None else rp.ROAD_FRACTION_TARGET),'band':[lo,hi],'road_fraction':frac,
           'in_band':bool(lo<=frac<=hi),'selected_roads':len(plan.get('roads',[])),'roads':[x['id'] for x in plan.get('roads',[])],
