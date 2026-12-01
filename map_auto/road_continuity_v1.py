@@ -24,6 +24,7 @@ LEG = 8
 # 문제 B: 같은 이름 본선 보정. 계획(selected)에 빠진 실제 구간은 타일로 때우지 않고
 # 원자료 way 의 순서 있는 셀에 근거해 잇는다. 상한·근거 없이는 아무것도 더하지 않는다.
 MAX_NAMEFIX = 96        # 한 번의 보정으로 새로 칠할 수 있는 최대 타일
+CROSS_RADIUS = 1        # 수역 횡단 근거(교량/횡단 셀)를 인정하는 탐색 반경(타일)
 NAME_TOLERANCE = 1      # 지도 래스터화와 원자료 래스터화의 측정된 1칸 지터
 MIN_NAME_RUN = 2        # 계획 밖 구간으로 인정하는 최소 실제 구간(타일)
 LINK_CLASSES = frozenset({'motorway_link','trunk_link','primary_link','secondary_link','tertiary_link','service'})
@@ -83,7 +84,10 @@ class SourceGraph:
         self.name_cells={}; self.name_classes={}; self.named_names={}
         self.name_main={}
         self.way_cells={}; self.way_meta={}; self.cell_ways={}
-    def add_path(self,path,ident=None,name=None,key=None,highway=None):
+    def add_path(self,path,ident=None,name=None,key=None,highway=None,catalog=None):
+        # `catalog` 은 그 way 가 속한 카탈로그 그룹 ID 다. 원자료 요소는 카탈로그 그룹으로 한 번,
+        # frame.network_source_elements 로 한 번 더 들어오므로(키는 ident:/way: 로 다르다),
+        # 계획 밖 판정은 way: 키에서도 이 값으로 해야 한다(3차: plan_note 오판 수정).
         arr=None
         if ident is not None:
             key2=str(ident)
@@ -111,18 +115,19 @@ class SourceGraph:
                 if highway: self.name_classes[name].add(highway)
             if key:
                 self.way_cells.setdefault(key,set()).update(seq)
-                meta=self.way_meta.setdefault(key,{'name':name,'highway':highway,'catalog':ident})
+                meta=self.way_meta.setdefault(key,{'name':name,'highway':highway,
+                                                   'catalog':ident if catalog is None else catalog})
                 if ident is not None: meta['catalog']=ident
                 for p in seq: self.cell_ways.setdefault(p,set()).add(key)
-    def add_geometry(self,g,ident=None,name=None,key=None,highway=None):
+    def add_geometry(self,g,ident=None,name=None,key=None,highway=None,catalog=None):
         if g is None or g.is_empty: return
         if g.geom_type not in ('LineString','LinearRing'):
-            for sub in getattr(g,'geoms',()): self.add_geometry(sub,ident,name,key,highway)
+            for sub in getattr(g,'geoms',()): self.add_geometry(sub,ident,name,key,highway,catalog)
             return
         # geometry already clipped to frame by caller. Use original vertices.
         H,W=self.shape
         cells=[(min(H-1,max(0,math.floor(y))),min(W-1,max(0,math.floor(x)))) for x,y,*_ in g.coords]
-        for a,b in zip(cells,cells[1:]): self.add_path(digital_line(a,b),ident,name,key,highway)
+        for a,b in zip(cells,cells[1:]): self.add_path(digital_line(a,b),ident,name,key,highway,catalog)
     def has_path(self,path,arr=None,shift=0):
         """Exact ordered edge sequence; optional ONE consistent translation,
         only for audit of raster displacement, never for constructing a path."""
@@ -171,6 +176,12 @@ def name_main_cells(graph,name):
 
 def build_evidence(groups,rest,frame,geom,shape=(500,500)):
     graph=SourceGraph(shape)
+    # 원자료 요소 -> 카탈로그 그룹 ID. 원자료는 카탈로그 그룹과 network_source_elements 양쪽으로
+    # 들어오므로, way: 키도 자기가 속한 그룹을 알아야 계획 안/밖을 맞게 가른다.
+    elem_catalog={}
+    for ident,group in groups.items():
+        if group.get('kind')=='road':
+            for e,_ in group.get('elements',()): elem_catalog[(e.get('type'),e.get('id'))]=str(ident)
     def add(e,ident=None,name=None):
         tags=e.get('tags',{}); h=tags.get('highway')
         if h not in DRIVABLE or tags.get('access') in ('no','private') or tags.get('motor_vehicle') in ('no','private') or tags.get('service') in ('parking_aisle','driveway'): return
@@ -179,7 +190,8 @@ def build_evidence(groups,rest,frame,geom,shape=(500,500)):
         nm=name
         if nm is None: nm=str(tags.get('name') or tags.get('ref') or '').strip()
         key=('ident:'+str(ident)) if ident is not None else ('way:'+str(e.get('id')))
-        graph.add_geometry(g.intersection(frame.domain),ident,nm or None,key,h)
+        catalog=ident if ident is not None else elem_catalog.get((e.get('type'),e.get('id')))
+        graph.add_geometry(g.intersection(frame.domain),ident,nm or None,key,h,catalog)
         if ident is not None and nm: graph.named_names[str(ident)]=nm
     for ident,group in groups.items():
         if group.get('kind')=='road':
@@ -254,7 +266,18 @@ def legal(ed,p,real):
         return int(ed.grid[p]) in (0,8)
     if not real: return False
     if int(ed.terrain[p])==2:
-        return bool(getattr(ed,'connect_cross',ed.cross)[p] or ed.cross[p])
+        # 수역 횡단: 문서화된 횡단 셀(교량 81 / 원자료 도로가 물을 가로지르는 셀)이 있어야 한다.
+        # 수면은 실제 하천보다 1~2칸 넓게 그려지므로(수역 마스크 폭) 횡단 근거가 양안 쪽
+        # 한 칸 안쪽에만 찍히는 경우가 있다. 그 한 칸 차이 때문에 실제로 원자료 도로가 물을
+        # 가로지르는 지점이 양안에서 끊기는 일을 막는다(3차: 수역 단절 수정).
+        # 근거 자체는 늘리지 않는다: 고정된 횡단 마스크에서 CROSS_RADIUS 안의 셀만 인정하고,
+        # 다리 덱이 양안 도로에 닿는지는 commit_extension 의 bridge_audit 검사가 그대로 본다.
+        ev=getattr(ed,'cross_evidence',None)
+        if ev is None: ev=ed.cross|ed.connect_cross
+        y,x=p
+        if ev[y,x]: return True
+        r=CROSS_RADIUS
+        return bool(ev[max(0,y-r):y+r+1,max(0,x-r):x+r+1].any())
     if int(ed.terrain[p])==3:
         return True # only reached via a raw mapped edge; 82 iff underlying mountain
     return False
@@ -438,16 +461,18 @@ def plan_note(ed,start,candidate):
     그 이름 도로의 전체 길이와 밀도 영향도 함께 남긴다.
     """
     g=source(ed); nm=candidate.route
+    if nm and nm in g.named_names: nm=g.named_names[nm]   # named_source 는 카탈로그 ID 를 돌려준다
     if not nm or not candidate.cells: return None
     sel={str(x) for x in getattr(ed,'continuity_selected',())}
     ways=[k for k in g.way_cells if g.way_meta.get(k,{}).get('name')==nm]
+    # 카탈로그 그룹 ID 가 있는 way(way: 키 포함)는 그 그룹이 선택돼 있으면 계획 안이다.
     outside=[k for k in ways if (g.way_meta[k].get('catalog') is None or str(g.way_meta[k]['catalog']) not in sel)]
     covered=sum(1 for p in candidate.cells if any(p in g.way_cells[k] for k in outside))
     if covered<MIN_NAME_RUN: return None
     cats=sorted({str(g.way_meta[k]['catalog']) for k in outside if g.way_meta[k].get('catalog')})
     return {'name':nm,'kind':candidate.kind,'added_tiles':len(candidate.cells),
             'outside_plan_tiles':covered,
-            'ways':[k.split(':',1)[-1] for k in outside][:12],'catalog_ids':cats,
+            'ways':sorted({k.split(':',1)[-1] for k in outside})[:12],'catalog_ids':cats,
             'name_total_tiles':len(g.name_cells.get(nm,())),
             'density_delta':round(len(candidate.cells)/float(ed.grid.size),6),
             'from':ptxy(start),'to':ptxy(candidate.hit)}
@@ -579,6 +604,7 @@ def commit_extension(ed,start,candidate):
 
 def extend(ed,max_source=MAX_SOURCE,max_virtual=MAX_VIRTUAL,budget=None):
     r=roads(ed.grid); ring=facility_ring(ed); done=[]; used=0
+    if hasattr(ed,'cross') : ed.cross_evidence=(ed.cross|ed.connect_cross).copy()   # 이번 호출의 고정 횡단 근거
     cap=max(0,int(budget)) if budget is not None else max(48,int(r.sum()*.025))
     if not isinstance(getattr(ed,'plan_corrections',None),list): ed.plan_corrections=[]
     for y,x in zip(*np.where(r&(degrees(r)==1)&~ring)):
@@ -627,6 +653,7 @@ def connect_components(ed,max_gap=8,target=None):
     only. Preserve every component for review instead of joining sideways.
     """
     g=source(ed); done=[]
+    if hasattr(ed,'cross'): ed.cross_evidence=(ed.cross|ed.connect_cross).copy()
     for _ in range(40):
         r=roads(ed.grid); lab,n=nd.label(r,structure=CROSS)
         if n<=1: break

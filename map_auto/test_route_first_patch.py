@@ -252,5 +252,81 @@ class RouteFirstTests(unittest.TestCase):
         z=e.clone(); z.plan_corrections.append({'name':'B'})
         self.assertEqual([x['name'] for x in e.plan_corrections],['A'])
 
+    # ---- 3차: 계획 밖 판정 (원자료가 카탈로그 그룹과 network_source_elements 양쪽으로 들어오는 실제 구조) ----
+    def _evidence(self,group_end,extra=()):
+        """카탈로그 그룹 D1('A')의 way 100 과, 선택과 무관한 원자료 way 들로 그래프를 만든다.
+        run_v2/prepare_v2 는 b.osm 결과를 `frame.network_source_elements` 로 함께 넘기므로
+        같은 도로가 `ident:D1` 과 `way:100` 두 키로 들어온다(2차 로그 §14-3 의 실제 구조)."""
+        way=lambda i,x,y0,y1,t:{'id':i,'type':'way','tags':t,'geom':LineString([(x,y0),(x,y1)])}
+        main=way(100,20,0,group_end,{'highway':'primary','name':'A'})
+        tails=[way(i,20,y0,y1,{'highway':'tertiary','name':'A'}) for i,y0,y1 in extra]
+        frame=SimpleNamespace(domain=box(0,0,70,70),network_source_elements=[main]+tails)
+        groups={'D1':{'kind':'road','name':'A','elements':[(main,False)]}}
+        g=rc.build_evidence(groups,[],frame,lambda e,f:e['geom'],(70,70))
+        e=Fixture(); e.continuity_source=g; e.continuity_selected=frozenset({'D1'})
+        e.draw((0,20),(25,20)); e.draw((35,5),(35,35))    # 본선은 25 에서 끊기고, 교차로만 그려져 있다
+        return e,g
+
+    def test_catalog_way_duplicate_keeps_its_group(self):
+        e,g=self._evidence(40)
+        self.assertEqual(g.way_meta['ident:D1']['catalog'],'D1')
+        self.assertEqual(g.way_meta['way:100']['catalog'],'D1')   # 중복 키도 제 계획 그룹을 안다
+
+    def test_own_selected_ways_are_not_plan_corrections(self):
+        # 같은 이름 본선을 자기 계획 안의 실제 way 로 이은 경우는 계획 보정이 아니다.
+        # (수정 전에는 way:100 이 catalog None 이라 9칸 전부 '계획 밖'으로 오판했다.)
+        e,g=self._evidence(40)
+        c=rc.propose(e,(25,20))
+        self.assertIsNotNone(c); self.assertEqual(c.hit,(35,20))          # 자기 계획 안의 실제 way 로 이어진다
+        self.assertTrue(rc.commit_extension(e,(25,20),c))
+        self.assertIsNone(rc.plan_note(e,(25,20),c)); self.assertEqual(rc.audit(e)['plan_corrections'],[])
+
+    def test_unmapped_same_name_way_is_the_only_plan_correction(self):
+        # 카탈로그 그룹이 없는 같은 이름 실제 way 로 이은 경우만 계획 보정으로 남는다.
+        e,g=self._evidence(25,extra=[(200,26,34)])
+        self.assertIsNone(g.way_meta['way:200'].get('catalog'))
+        c=rc.propose(e,(25,20))
+        self.assertIsNotNone(c); self.assertEqual(c.hit,(35,20))
+        self.assertTrue(rc.commit_extension(e,(25,20),c))
+        note=rc.plan_note(e,(25,20),c)
+        self.assertIsNotNone(note); self.assertEqual(note['name'],'A')
+        self.assertEqual(note['outside_plan_tiles'],9); self.assertEqual(note['catalog_ids'],[])
+        self.assertIn('200',note['ways'])
+
+    # ---- 3차: 수역 횡단 근거 (수역은 실제보다 1~2칸 넓게 그려진다) ----
+    def _river_crossing(self,evidence=True):
+        """도로가 (25,20) 에서 끊기고 x=26..28 이 하천, 건너편 (29,20) 에 도로가 있는 상황.
+        원자료 도로는 하천을 실제로 가로지른다(0..60). 횡단 근거(교량/횡단 셀)는
+        수면 안쪽 한 칸에만 찍혀 있다 — 실제 수역 마스크 폭 때문에 생기는 1칸 차이."""
+        e=Fixture(); e.draw((0,20),(25,20)); e.draw((29,20),(60,20))
+        e.terrain[26:29,:]=2; e.grid[26:29,:]=2
+        e.source((0,20),(60,20))
+        if evidence: e.cross[27,21]=True
+        return e
+
+    def test_river_crossing_within_evidence_radius_is_bridged(self):
+        e=self._river_crossing()
+        c=rc.propose(e,(25,20))
+        self.assertIsNotNone(c); self.assertEqual(c.hit,(29,20)); self.assertEqual(len(c.cells),3)
+        self.assertTrue(rc.commit_extension(e,(25,20),c))
+        self.assertTrue(all(e.grid[y,20]==81 for y in (26,27,28)))
+        # 양안 연결(bridge_audit)은 실제 Editor 검사로 검증한다(overnight_artifacts/round3 측정: half=0)
+
+    def test_river_without_crossing_evidence_is_not_bridged(self):
+        e=self._river_crossing(evidence=False)
+        self.assertIsNone(rc.propose(e,(25,20)))
+        self.assertNotIn(int(e.grid[27,20]),(8,81)); self.assertNotIn(int(e.grid[28,20]),(8,81))
+
+    def test_river_crossing_must_reach_the_far_bank(self):
+        e=Fixture(); e.draw((0,20),(25,20)); e.terrain[26:29,:]=2; e.grid[26:29,:]=2
+        e.source((0,20),(28,20)); e.cross[27,21]=True      # 원자료 도로가 물속에서 끝난다
+        self.assertIsNone(rc.propose(e,(25,20))); self.assertNotIn(int(e.grid[27,20]),(8,81))
+
+    def test_riverside_parallel_water_is_not_a_bridge(self):
+        # 강을 따라가는 도로: 물이 옆에 있지만 횡단 근거가 없으므로 물 위에 덱을 깔지 않는다.
+        e=Fixture(); e.draw((0,18),(60,18)); e.terrain[:,20:23]=2; e.grid[:,20:23]=2
+        e.source((0,18),(60,18))
+        self.assertFalse(rc.legal(e,(30,20),True)); self.assertFalse(rc.legal(e,(30,21),True))
+
 
 if __name__=='__main__': unittest.main(verbosity=2)
