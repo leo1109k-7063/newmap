@@ -5,21 +5,25 @@
       "code": "SEO",
       "name": "서울",
       "status": "REVIEW_REQUIRED",
-      "round": 1,
+      "round": 2,
       "road_components": 1,
-      "river_components": 4,
-      "road_fraction": 0.0384,
-      "errors": [],
+      "river_components": 3,
+      "road_fraction": 0.041516,
+      "errors": [
+        "허용되지 않은 막다른 도로 끝: 44",
+        "route-first: unsupported lateral road links: 2",
+        "route-first: unallowed road ends: 44"
+      ],
       "issues": [
-        "공항·항구 관통 도로: Airport A2 lacks a connected access road touching its boundary."
+        "허용되지 않은 막다른 도로 끝: 44 open road ends present in network"
       ],
       "center": [
         37.5666791,
         126.9782914
       ],
-      "map_sha256": "938cbcbe85d110a8c4d9c8bf610d758452556c4014151839d29e078cae422aa6",
-      "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46405194418",
-      "updated": "2026-11-30T11:05:14Z",
+      "map_sha256": "21ff967b01d6e9b19dd777554e94c8e230eec2b4b19a8234bdf51310f3afb6de",
+      "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46765333313",
+      "updated": "2026-12-01T23:07:49Z",
       "approved_available": true,
       "reference": true
     }
@@ -28,10 +32,10 @@
     "version": "2.2.2",
     "city": "SEO",
     "stage": "review_required",
-    "round": 1,
+    "round": 2,
     "max_rounds": 10,
-    "updated": "2026-11-30T11:05:09Z",
-    "url": "https://github.com/leo1109k-7063/newmap/actions/runs/46405194418",
+    "updated": "2026-12-01T23:07:42Z",
+    "url": "https://github.com/leo1109k-7063/newmap/actions/runs/46765333313",
     "workflow_result": "failure"
   }
 }
