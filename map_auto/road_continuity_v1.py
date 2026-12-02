@@ -653,12 +653,21 @@ END_TIP_RADIUS = 8      # 되돌린 끝가지 때문에 드러난 노선 셀을 
 #     직선 하나가 흡수하는 옆 흔들림은 LINEAR_APART 칸까지다(그래서 지도가 통째로 움직이지 않는다).
 #   · 진짜 대각선(45도)은 4-연결에서 정규 계단이 가장 곱은 선이므로 그대로 계단으로 그린다.
 #   · 새로 칠하는 셀은 마른 땅이어야 하고, 기존 다른 도로에 새로 닿으면 안 된다.
+# 9차(2026-12-02 사용자 지시 "지지직거리는 것 중 거의 수평 수준으로 가는데 조금 기울어진
+# 것도 보정"): 8차는 옆 흔들림을 `apart` 칸까지 흡수한 뒤 그 차이를 digital_line 으로
+# 다음 구간에 **분산**해 그렸다. 그래서 1:8~1:5 의 완만한 기울기는 `5칸 직선 → 1칸 → 5칸 →
+# 1칸` 처럼 흔들림이 다시 흩어져 '거의 수평인데 살짝 기운' 선으로 남았다.
+# 9차는 수평 level 을 **유지한 채 최대한 길게** 긋고, level 이 어긋나는 곳에서만
+# 1~2칸짜리 **직각 한 번**으로 옮긴다. 그래서 같은 완만한 기울기가
+# `긴 직선 + 2칸 직각 + 긴 직선` 이 된다(수평·거의 수직 대칭).
 LINEAR_APART = 2        # 직선 한 구간이 흡수하는 옆 흔들림(타일)
-LINEAR_LOOK = 6         # 진행 축을 정할 때 보는 앞쪽 칸 수
+LINEAR_LOOK = 8         # 진행 축을 정할 때 보는 앞쪽 칸 수(짧은 흔들림에 축이 바뀌지 않게)
 LINEAR_MIN = 6          # 다시 그릴 최소 마른 땅 구간(타일)
 LINEAR_EDGE = 3         # 구간 양 끝에서 손대지 않고 남기는 칸(교차로 접속부 보존)
 LINEAR_RUN_MIN = 4      # 이보다 짧은 구간은 직선으로 보지 않고 원래 계단을 유지
 LINEAR_RATIO_MAX = 0.4  # 옆/앞 비가 이보다 크면(약 22도 이상) 진짜 대각선으로 보고 손대지 않는다
+LINEAR_STEP_MAX = 3     # level 을 옮길 때 허용하는 직각 이동(타일) — 이보다 크면 원본 계단 유지
+LINEAR_PASS_MAX = 2     # auto() 한 번에 도는 정리 패스 수(세선화 직후 1 + 잔여 정리 1)
 
 
 def end_run(r,p,limit=MAX_CUT+8):
@@ -1193,13 +1202,42 @@ def road_chains(r):
     return out
 
 
-def linear_runs(cells,apart=LINEAR_APART,look=LINEAR_LOOK):
-    """한 사슬을 [긴 직선] + [1~2칸 대각선] 으로 다시 그린다(양 끝 고정).
+def turn_count(path):
+    """경로의 방향 전환 횟수(같은 방향 연속 구간 수 - 1). 0 이면 완전한 직선."""
+    dirs=[(b[0]-a[0],b[1]-a[1]) for a,b in zip(path,path[1:])]
+    return sum(1 for a,b in zip(dirs,dirs[1:]) if a!=b)
 
-    직선 한 구간은 좌표 하나를 고정하고 그 좌표에서 `apart` 칸 안에 있는 원본 셀을 모두
-    흡수한다. 그래서 3~5칸마다 1칸씩 흔들리던 완만한 대각선이 긴 직선 + 짧은 1~2칸
-    대각선(또는 90도 직각)으로 바뀌고, 이동 거리는 apart 칸을 넘지 않는다.
-    진행 축은 앞쪽 `look` 칸을 보고 정하므로 짧은 흔들림에 축이 바뀌지 않는다.
+
+def _straight_to(out,along,end):
+    """out[-1] 과 같은 줄(level)에서 `along` 축 방향으로 end 까지 직선을 긋는다."""
+    pos=out[-1]; s=1 if end>pos[along] else -1
+    for _ in range(abs(end-pos[along])):
+        pos=(pos[0]+(s if along==0 else 0),pos[1]+(s if along==1 else 0))
+        out.append(pos)
+    return out
+
+
+def _jog_to(out,fixed,level):
+    """`fixed` 축 방향으로 level 까지 90도 직각 한 번(1~3칸). level 을 옮기는 유일한 방법이다."""
+    pos=out[-1]; d=level-pos[fixed]
+    if not d: return out
+    s=1 if d>0 else -1
+    for _ in range(abs(d)):
+        pos=(pos[0]+(s if fixed==0 else 0),pos[1]+(s if fixed==1 else 0))
+        out.append(pos)
+    return out
+
+
+def linear_runs(cells,apart=LINEAR_APART,look=LINEAR_LOOK):
+    """한 사슬을 [긴 직선] + [1~3칸 직각] 으로 다시 그린다(양 끝 고정).
+
+    수평(또는 거의 수직) level 을 **유지한 채** 그 level 에서 `apart` 칸 안에 있는 원본 셀을
+    최대한 길게 흡수해 하나의 긴 직선으로 긋고, level 이 어긋나는 곳에서만 1~3칸
+    **직각 한 번**으로 level 을 옮긴다. 그래서 `3~5칸마다 1칸씩` 흔들리던 완만한 기울기가
+    `5칸 직선 → 1칸 → 5칸 → 1칸`(분산)이 아니라 `긴 직선 → 2칸 직각 → 긴 직선` 이 된다.
+    같은 규칙이 거의 수직 구간에도 그대로 적용된다(대칭).
+    진행 축은 앞쪽 `look` 칸을 보고 정하므로 짧은 흔들림에 축이 바뀌지 않고,
+    옆/앞 비가 LINEAR_RATIO_MAX 를 넘는 진짜 대각선은 원래 계단을 유지한다.
     """
     n=len(cells)
     if n<3: return list(cells)
@@ -1216,22 +1254,32 @@ def linear_runs(cells,apart=LINEAR_APART,look=LINEAR_LOOK):
             continue
         vertical=ady>adx
         fixed=1 if vertical else 0          # 고정하는 좌표(세로 진행이면 x, 가로 진행이면 y)
-        base=cells[i][fixed]
+        along=1-fixed                       # 진행하는 좌표
+        base=out[-1][fixed]                 # 지금의 직선 level 을 유지한다
         k=i+1; last=i
         while k<n and abs(cells[k][fixed]-base)<=apart:
             last=k; k+=1
-        # 직선으로 볼 수 없을 만큼 짧으면(45도 대각선) 원래 계단을 그대로 따라간다.
+        # 이 level 로 흡수할 칸이 직선으로 볼 만큼 없으면(45도 대각선·급한 꺾임)
+        # level 을 원본 쪽으로 한 칸 옮기거나 원래 계단을 그대로 따라간다.
         if last-i<LINEAR_RUN_MIN:
-            out+=digital_line(out[-1],cells[i+1])[1:]
-            i+=1
+            d=cells[i+1][fixed]-base
+            if d and abs(d)<=LINEAR_STEP_MAX:
+                out=_jog_to(out,fixed,base+d)
+            else:
+                out+=digital_line(out[-1],cells[i+1])[1:]
+                i+=1
             continue
-        target=list(cells[last]); target[fixed]=base; target=tuple(target)
-        if target!=out[-1]: out+=digital_line(out[-1],target)[1:]
-        if last==n-1:
-            if target!=cells[-1]: out+=digital_line(out[-1],cells[-1])[1:]
-            return out
+        # ① 이 level 에서 축 방향 긴 직선(완만한 기울기는 여기서 흡수된다)
+        out=_straight_to(out,along,cells[last][along])
         i=last
-    if out[-1]!=cells[-1]: out+=digital_line(out[-1],cells[-1])[1:]
+    if out[-1]!=cells[-1]:
+        # 마지막 한 칸: 작은 차이면 직각 하나로, 아니면 원본 계단을 따라 붙인다.
+        dy=cells[-1][0]-out[-1][0]; dx=cells[-1][1]-out[-1][1]
+        if abs(dy)<=LINEAR_STEP_MAX and abs(dx)<=LINEAR_STEP_MAX:
+            out=_jog_to(out,0,cells[-1][0])
+            out=_straight_to(out,1,cells[-1][1])
+        else:
+            out+=digital_line(out[-1],cells[-1])[1:]
     return out
 
 
@@ -1289,6 +1337,9 @@ def _linear_pass(ed,skip=()):
                 new=list(linear_runs(cells))
             else: continue
             if new==cells or skipped(cells): continue
+            # 9차: 더 곧아지는 구간만 바꾼다. 꺾임이 줄지 않는 재작성은 버린다 — 이 규칙이
+            #  정리 패스를 여러 번 돌려도 지도가 조금씩 밀리지 않게 하는 고정점이다.
+            if turn_count(new)>turn_count(cells): continue
             if linear_commit(ed,cells,new):
                 applied.append((cells,new)); r=roads(ed.grid)
     return applied
@@ -1304,12 +1355,16 @@ def _linear_state(ed):
 
 
 def linearize_roads(ed):
-    """도로 인식(중심선 세선화) 직후: 대각선·지그재그를 직선 + 1~2칸 대각선 + 직각으로 보정.
+    """도로 인식(중심선 세선화) 직후: 대각선·지그재그를 직선 + 짧은 직각으로 보정.
     교량·터널·물·시설·지도 경계 셀은 고정점으로 두고 그 사이의 마른 땅 구간만 다시 그린다.
     한 번에 하나씩 원자적으로 적용하고, 정리 때문에 새 옆 연결(지름길)이 생기면 그 자리를
     빼고 다시 한 번만 시도한다. 그래도 검사가 나빠지면 정리 전체를 되돌린다(검사 기준 유지).
+    auto() 한 번에 최대 LINEAR_PASS_MAX 회(세선화 직후 1 + 잇기·정리 뒤 1) 돈다 — 뒤 패스가
+    잇기/막다른가지 정리가 새로 남긴 1칸 흔들림을 마저 편다. 더 곧아지는 구간만 바꾸고
+    (turn_count 가 늘면 거부) 이미 편 지도에서는 아무것도 바꾸지 않으므로 반복해도 멱등이다.
     """
-    if getattr(ed,'_rf_linearized',False): return {'runs':0,'skipped':True}
+    used=int(getattr(ed,'_rf_linearize_passes',0))
+    if used>=LINEAR_PASS_MAX: return {'runs':0,'skipped':True}
     saved_grid=ed.grid.copy(); saved_req=ed.required_road.copy(); saved_log=len(ed.log)
     base=_linear_state(ed)
     skip=[]; applied=[]; attempt=0
@@ -1325,6 +1380,7 @@ def linearize_roads(ed):
                           'tiles_out':sum(len(n) for _,n in applied),
                           'moved':sum(len({p for p in c if p not in set(n)}) for c,n in applied)})
             ed._rf_linearized=True
+            ed._rf_linearize_passes=used+1
             if stats['runs']:
                 ed.log.append({'op':'route_first_linearize',**stats})
             return stats
@@ -1454,10 +1510,15 @@ def install(Editor):
         # Same safe pruning rules, return count for legacy call sites.
         return sum(z['tiles'] for z in prune(self))
     def auto(self,*args,**kwargs):
+        # 9차: 정리 패스 상한은 auto() 호출 단위다. 세선화 직후 1회(edit_engine.auto 안) +
+        # 잇기·막다른가지 정리 뒤 1회(아래) — 호출이 끝나면 초기화되어 다음 auto() 에서 다시 돈다.
+        self._rf_linearize_passes=0
         result=old_auto(self,*args,**kwargs)
         extend(self); repair_shortcuts(self); prune(self)
         # 7차: 위 pass 들이 남긴 열린 끝을 근거 연결·물 횡단·교차로 되돌리기로 정리한다.
         resolve_ends(self)
+        # 9차: 잇기·정리 패스가 새로 남긴 1칸 흔들림을 마저 편다(같은 검사·되돌림 규칙).
+        linearize_roads(self)
         return result
     def local(self,action):
         if action.get('op')=='draw_road':
