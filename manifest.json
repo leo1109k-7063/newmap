@@ -4,38 +4,35 @@
     "SEO": {
       "code": "SEO",
       "name": "서울",
-      "status": "REVIEW_REQUIRED",
-      "round": 2,
+      "status": "AI_APPROVED",
+      "round": 0,
       "road_components": 1,
       "river_components": 3,
-      "road_fraction": 0.041516,
-      "errors": [
-        "허용되지 않은 막다른 도로 끝: 44",
-        "route-first: unsupported lateral road links: 2",
-        "route-first: unallowed road ends: 44"
-      ],
-      "issues": [
-        "허용되지 않은 막다른 도로 끝: 44 open road ends present in network"
-      ],
+      "road_fraction": 0.04184,
+      "errors": [],
+      "issues": [],
       "center": [
         37.5666791,
         126.9782914
       ],
-      "map_sha256": "21ff967b01d6e9b19dd777554e94c8e230eec2b4b19a8234bdf51310f3afb6de",
-      "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46765333313",
-      "updated": "2026-12-01T23:07:49Z",
+      "map_sha256": "84ddac15863fe83f0ebfa0c6bfceae757536b67cb313995b9e21ba66bc149ae0",
+      "run_url": "https://github.com/leo1109k-7063/newmap/actions/runs/46780406182",
+      "updated": "2026-12-02T00:46:08Z",
       "approved_available": true,
       "reference": true
     }
   },
   "last_run": {
     "version": "2.2.2",
-    "city": "SEO",
-    "stage": "review_required",
-    "round": 2,
+    "city": null,
+    "stage": "completed",
+    "round": 0,
     "max_rounds": 10,
-    "updated": "2026-12-01T23:07:42Z",
-    "url": "https://github.com/leo1109k-7063/newmap/actions/runs/46765333313",
-    "workflow_result": "failure"
+    "updated": "2026-12-02T00:46:02Z",
+    "completed": [
+      "SEO"
+    ],
+    "url": "https://github.com/leo1109k-7063/newmap/actions/runs/46780406182",
+    "workflow_result": "success"
   }
 }
