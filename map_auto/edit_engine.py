@@ -1046,6 +1046,9 @@ class Editor:
         # junctions and open ends are judged. Ramp rings become simple junctions.
         self.link_diagonal_touches(); self.merge_parallel_lanes(); self.thin_to_centerline()
         self.merge_loop_ladders(); self.simplify_loops()
+        # route-first 8차: 도로 인식(중심선) 직후·끊어진 길을 잇기 전에 대각선과 지그재그를
+        # 직선 + 1~2칸 대각선 + 직각으로 정리한다(설치된 경우에만).
+        if hasattr(self,'linearize_roads'): self.linearize_roads()
         if components(roads(self.grid))[1]>1: self.network_fix()
         # A network can be one component and still show roads that stop just short of the
         # road they run into, or meet it only corner-to-corner. Close those where the real

@@ -642,6 +642,24 @@ MAX_WATER_CROSS = 12    # 원자료 도로가 물을 건너는 끝에서 허용�
 END_ROUNDS = 6          # 연결→횡단→되돌리기 반복 상한
 END_TIP_RADIUS = 8      # 되돌린 끝가지 때문에 드러난 노선 셀을 같은 tip 으로 인정하는 거리
 
+# ─────────────────────────────────────────────────────────────────────────────
+# 8차: 도로 인식(중심선 세선화) 직후 대각선·지그재그 정리 (linearize).
+# 세선화된 중심선은 원자료 폴리라인의 작은 꺾임을 그대로 물려받아, 완만한 대각선이
+# 1칸씩 어긋나는 계단(지지직)으로 남는다. 사용자 지시(2026-12-02): "도로 인식 후
+# 대각선(특히 3~5칸의 완만한 대각선)을 직선과 1~2칸짜리 대각선, 직각으로 보정".
+# 여기서는 검사 기준을 낮추지 않고 모양만 정리한다:
+#   · 교차로(차수≠2)와 보호 셀(교량 81·터널 82·물·산·시설·지도 경계)은 고정한다.
+#   · 고정점 사이의 마른 땅 구간을 [긴 직선] + [1~2칸 대각선/90도 직각] 으로 다시 그린다.
+#     직선 하나가 흡수하는 옆 흔들림은 LINEAR_APART 칸까지다(그래서 지도가 통째로 움직이지 않는다).
+#   · 진짜 대각선(45도)은 4-연결에서 정규 계단이 가장 곱은 선이므로 그대로 계단으로 그린다.
+#   · 새로 칠하는 셀은 마른 땅이어야 하고, 기존 다른 도로에 새로 닿으면 안 된다.
+LINEAR_APART = 2        # 직선 한 구간이 흡수하는 옆 흔들림(타일)
+LINEAR_LOOK = 6         # 진행 축을 정할 때 보는 앞쪽 칸 수
+LINEAR_MIN = 6          # 다시 그릴 최소 마른 땅 구간(타일)
+LINEAR_EDGE = 3         # 구간 양 끝에서 손대지 않고 남기는 칸(교차로 접속부 보존)
+LINEAR_RUN_MIN = 4      # 이보다 짧은 구간은 직선으로 보지 않고 원래 계단을 유지
+LINEAR_RATIO_MAX = 0.4  # 옆/앞 비가 이보다 크면(약 22도 이상) 진짜 대각선으로 보고 손대지 않는다
+
 
 def end_run(r,p,limit=MAX_CUT+8):
     """degree-1 끝에서 첫 교차로까지의 한 줄. 교차로가 limit 안에 없으면 (None,1)."""
@@ -1143,6 +1161,189 @@ def prune(ed,max_tiles=None,min_length=1):
     return done
 
 
+def road_chains(r):
+    """4-연결 도로망을 교차로(차수≠2) 사이의 사슬로 나눈다. 순수 순환은 마지막에 모은다."""
+    deg=degrees(r); shape=r.shape; seen=set(); out=[]
+    def step_list(p):
+        return [q for _,q in neighbors(p,shape) if r[q]]
+    def walk(a,b):
+        path=[a,b]; prev,cur=a,b
+        while deg[cur]==2:
+            nxt=[q for q in step_list(cur) if q!=prev]
+            if len(nxt)!=1: break
+            prev,cur=cur,nxt[0]; path.append(cur)
+        return path
+    for y,x in zip(*np.where(r&(deg!=2))):
+        p=(int(y),int(x))
+        for q in step_list(p):
+            if (p,q) in seen: continue
+            path=walk(p,q)
+            for a,b in zip(path,path[1:]):
+                seen.add((a,b)); seen.add((b,a))
+            out.append(path)
+    rest={(int(y),int(x)) for y,x in zip(*np.where(r))}-{c for ch in out for c in ch}
+    while rest:
+        a=min(rest); path=[a]; prev=None; cur=a
+        while True:
+            nxt=[q for q in step_list(cur) if q!=prev]
+            if not nxt: break
+            prev,cur=cur,nxt[0]; path.append(cur)
+            if cur==a: break
+        rest.difference_update(path); out.append(path)
+    return out
+
+
+def linear_runs(cells,apart=LINEAR_APART,look=LINEAR_LOOK):
+    """한 사슬을 [긴 직선] + [1~2칸 대각선] 으로 다시 그린다(양 끝 고정).
+
+    직선 한 구간은 좌표 하나를 고정하고 그 좌표에서 `apart` 칸 안에 있는 원본 셀을 모두
+    흡수한다. 그래서 3~5칸마다 1칸씩 흔들리던 완만한 대각선이 긴 직선 + 짧은 1~2칸
+    대각선(또는 90도 직각)으로 바뀌고, 이동 거리는 apart 칸을 넘지 않는다.
+    진행 축은 앞쪽 `look` 칸을 보고 정하므로 짧은 흔들림에 축이 바뀌지 않는다.
+    """
+    n=len(cells)
+    if n<3: return list(cells)
+    out=[cells[0]]; i=0; guard=0
+    while i<n-1 and guard<4*n:
+        guard+=1
+        j=min(n-1,i+look)
+        dy=cells[j][0]-cells[i][0]; dx=cells[j][1]-cells[i][1]
+        ady,adx=abs(dy),abs(dx)
+        if max(ady,adx)==0 or min(ady,adx)/float(max(ady,adx))>LINEAR_RATIO_MAX:
+            # 진짜 대각선은 4-연결에서 정규 계단이 가장 곱은 선이다: 그대로 따라간다.
+            out+=digital_line(out[-1],cells[i+1])[1:]
+            i+=1
+            continue
+        vertical=ady>adx
+        fixed=1 if vertical else 0          # 고정하는 좌표(세로 진행이면 x, 가로 진행이면 y)
+        base=cells[i][fixed]
+        k=i+1; last=i
+        while k<n and abs(cells[k][fixed]-base)<=apart:
+            last=k; k+=1
+        # 직선으로 볼 수 없을 만큼 짧으면(45도 대각선) 원래 계단을 그대로 따라간다.
+        if last-i<LINEAR_RUN_MIN:
+            out+=digital_line(out[-1],cells[i+1])[1:]
+            i+=1
+            continue
+        target=list(cells[last]); target[fixed]=base; target=tuple(target)
+        if target!=out[-1]: out+=digital_line(out[-1],target)[1:]
+        if last==n-1:
+            if target!=cells[-1]: out+=digital_line(out[-1],cells[-1])[1:]
+            return out
+        i=last
+    if out[-1]!=cells[-1]: out+=digital_line(out[-1],cells[-1])[1:]
+    return out
+
+
+def linear_commit(ed,cells,new):
+    """한 구간만 원자적으로 다시 그린다. 새 셀은 마른 땅, 기존 다른 도로와 새 접촉 없음.
+    양 끝(교차로·보호 셀에 붙는 셀)은 그대로 두므로 연결성과 열린 끝은 바뀌지 않는다.
+    """
+    if not new or len(new)<2 or new[0]!=cells[0] or new[-1]!=cells[-1]: return False
+    if len(set(new))!=len(new): return False
+    r=roads(ed.grid); shape=ed.grid.shape
+    if any(not r[p] for p in cells): return False
+    if any(not inmap(p,shape) for p in new): return False
+    if any(abs(a[0]-b[0])+abs(a[1]-b[1])!=1 for a,b in zip(new,new[1:])): return False
+    mask=r.copy()
+    for p in cells: mask[p]=False
+    ring=facility_ring(ed)
+    for p in new[1:-1]:
+        if int(ed.terrain[p])!=0 or int(ed.grid[p]) not in (0,8): return False
+        if ed.facility[p] or ring[p] or mask[p]: return False
+        for _,q in neighbors(p,shape):
+            if mask[q]: return False        # 다른 도로에 새로 닿으면 옆 연결(지름길)이 될 수 있다
+    for p in cells:
+        ed.grid[p]=ed.terrain[p]; ed.required_road[p]=False
+    for p in new:
+        ed.grid[p]=8; ed.required_road[p]=True
+    return True
+
+
+def _linear_pass(ed,skip=()):
+    """정리 단계 한 번. skip 에 든 상자(교차로 옆 연결이 생긴 곳)는 건드리지 않는다."""
+    r=roads(ed.grid)
+    if not r.any(): return []
+    shape=ed.grid.shape; ring=facility_ring(ed)
+    def fixed(p):
+        if p[0] in (0,shape[0]-1) or p[1] in (0,shape[1]-1): return True
+        return int(ed.grid[p])!=8 or int(ed.terrain[p])!=0 or bool(ed.facility[p] or ring[p])
+    def skipped(cells):
+        y0=min(p[0] for p in cells)-1; y1=max(p[0] for p in cells)+1
+        x0=min(p[1] for p in cells)-1; x1=max(p[1] for p in cells)+1
+        return any(not (y1<a or y0>b or x1<c or x0>d) for a,b,c,d in skip)
+    applied=[]
+    for chain in road_chains(r):
+        parts=[]; cur=[]
+        for p in chain:
+            if fixed(p):
+                if len(cur)>=2: parts.append(cur)
+                cur=[]
+            else: cur.append(p)
+        if len(cur)>=2: parts.append(cur)
+        for cells in parts:
+            if len(cells)>=LINEAR_EDGE*2+LINEAR_MIN:
+                head=list(cells[:LINEAR_EDGE]); core=cells[LINEAR_EDGE:-LINEAR_EDGE]; tail=list(cells[-LINEAR_EDGE:])
+                new=head+list(linear_runs(core))+tail
+            elif len(cells)>=LINEAR_MIN:
+                new=list(linear_runs(cells))
+            else: continue
+            if new==cells or skipped(cells): continue
+            if linear_commit(ed,cells,new):
+                applied.append((cells,new)); r=roads(ed.grid)
+    return applied
+
+
+def _linear_state(ed):
+    """정리 전후 비교용 최소 상태: 옆 연결·열린 끝·연결성·노선 누락."""
+    links=[x for x in shortcut_audit(ed) if not x['mapped']]
+    cov=route_coverage(ed,roads(ed.grid),8)
+    return {'unsupported':len(links),'open_ends':len(bad_ends(ed)),
+            'components':component_count(roads(ed.grid)),
+            'missing_runs':len(cov['runs']),'missing':cov['missing'],'issues':links}
+
+
+def linearize_roads(ed):
+    """도로 인식(중심선 세선화) 직후: 대각선·지그재그를 직선 + 1~2칸 대각선 + 직각으로 보정.
+    교량·터널·물·시설·지도 경계 셀은 고정점으로 두고 그 사이의 마른 땅 구간만 다시 그린다.
+    한 번에 하나씩 원자적으로 적용하고, 정리 때문에 새 옆 연결(지름길)이 생기면 그 자리를
+    빼고 다시 한 번만 시도한다. 그래도 검사가 나빠지면 정리 전체를 되돌린다(검사 기준 유지).
+    """
+    if getattr(ed,'_rf_linearized',False): return {'runs':0,'skipped':True}
+    saved_grid=ed.grid.copy(); saved_req=ed.required_road.copy(); saved_log=len(ed.log)
+    base=_linear_state(ed)
+    skip=[]; applied=[]; attempt=0
+    stats={'runs':0,'tiles_in':0,'tiles_out':0,'moved':0,'rolled_back':False}
+    while attempt<2:
+        attempt+=1
+        applied=_linear_pass(ed,skip)
+        repair_shortcuts(ed,respect_plan=False)
+        now=_linear_state(ed)
+        if now['unsupported']<=base['unsupported'] and now['open_ends']<=base['open_ends'] \
+           and now['components']<=base['components'] and now['missing_runs']<=base['missing_runs']:
+            stats.update({'runs':len(applied),'tiles_in':sum(len(c) for c,_ in applied),
+                          'tiles_out':sum(len(n) for _,n in applied),
+                          'moved':sum(len({p for p in c if p not in set(n)}) for c,n in applied)})
+            ed._rf_linearized=True
+            if stats['runs']:
+                ed.log.append({'op':'route_first_linearize',**stats})
+            return stats
+        # 나빠진 곳: 새 옆 연결이 생긴 자리를 건드리지 않고 다시 시도한다.
+        bad=[(min(p[0] for p in [(y,x) for x,y in i['path']]),
+              max(p[0] for p in [(y,x) for x,y in i['path']]),
+              min(p[1] for p in [(y,x) for x,y in i['path']]),
+              max(p[1] for p in [(y,x) for x,y in i['path']])) for i in now['issues']][:8]
+        ed.grid[:]=saved_grid; ed.required_road[:]=saved_req
+        del ed.log[saved_log:]
+        if not bad: break
+        skip=bad
+    ed.grid[:]=saved_grid; ed.required_road[:]=saved_req
+    del ed.log[saved_log:]
+    stats['rolled_back']=True
+    ed.log.append({'op':'route_first_linearize','rolled_back':True,'reason':'linearize would worsen the audit'})
+    return stats
+
+
 def repair_shortcuts(ed,respect_plan=True):
     """Remove unsupported short side connector only transactionally. If this
     exposes a true road end, try to restore its route; never cut a long axis.
@@ -1285,6 +1486,7 @@ def install(Editor):
         m['errors']=list(dict.fromkeys(errors)); return m
     Editor.link_components=links; Editor.close_open_ends=close; Editor.close_short_gaps=short
     Editor.extend_ends=extend_ends; Editor.short_gap_ends=short_ends; Editor.prune_dead_ends=prune
+    Editor.linearize_roads=linearize_roads
     Editor.thin_to_centerline=thin_to_centerline if old_thin is not None else old_thin
     Editor.trim_short_stubs=trim; Editor.link_diagonal_touches=diagonal_repair; Editor.auto=auto; Editor.local=local; Editor.metrics=metrics; Editor.clone=clone
     Editor._route_first_installed=True
