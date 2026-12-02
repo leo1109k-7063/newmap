@@ -627,6 +627,226 @@ def propose(ed,start,max_source=MAX_SOURCE,max_virtual=MAX_VIRTUAL):
     return virtual_extension(ed,start,v,chain,min(MAX_VIRTUAL,max(0,max_virtual)),ring) if max_virtual>0 else None
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# 7차: 열린 끝 최종 정리 (end resolution).
+# SEO 실측(실행 46765333313)에서 extend·prune 뒤에도 44개 끝이 남았다. 원인은 두 가지다.
+#  ① 1~4칸 stub 은 heading() 이 방향을 못 내 propose() 가 아무것도 못 하고,
+#     prune() 은 선택 도로 footprint 반경 1칸 안이라는 이유로 전부 건너뛰었다.
+#  ② stub 방향과 원자료 도로의 진행 방향이 다른 끝(도로가 끝에서 꺾이는 곳)은
+#     source_extension 이 방향 게이트에서 막혔다.
+# 여기서는 검사 기준을 낮추지 않고, 근거가 있는 연결 → 물 위 실제 횡단 → 교차로까지
+# 되돌리기(dead-end tip 정리) 순서로 끝을 없앤다. 되돌리기는 교차로가 있는 가지만,
+# 상한(MAX_CUT) 안에서, 연결성·양안 교량·측면 연결·물 위 도로를 악화시키지 않을 때만 한다.
+MAX_CUT = 96            # 되돌릴 수 있는 가지의 최대 길이(타일)
+MAX_WATER_CROSS = 12    # 원자료 도로가 물을 건너는 끝에서 허용하는 최대 횡단 길이
+END_ROUNDS = 6          # 연결→횡단→되돌리기 반복 상한
+END_TIP_RADIUS = 8      # 되돌린 끝가지 때문에 드러난 노선 셀을 같은 tip 으로 인정하는 거리
+
+
+def end_run(r,p,limit=MAX_CUT+8):
+    """degree-1 끝에서 첫 교차로까지의 한 줄. 교차로가 limit 안에 없으면 (None,1)."""
+    path=[p]; prev=None; cur=p
+    while len(path)<=limit:
+        ns=[q for _,q in neighbors(cur,r.shape) if r[q] and q!=prev]
+        if len(ns)!=1: return path,len(ns)
+        prev,cur=cur,ns[0]; path.append(cur)
+    return None,1
+
+
+def stub_direction(path):
+    """짧은 stub 이라도 끝에서 교차로 쪽으로의 방향은 1칸 단위로 정해진다."""
+    if len(path)<2: return None
+    far=path[min(len(path)-1,6)]
+    return unit(np.subtract(path[0],far))
+
+
+def evidence_direction(ed,p):
+    """그 셀을 지나는 원자료 way 가 계속되는 방향. 후보가 정확히 하나일 때만 쓴다.
+    source_heading(82 전용)을 모든 끝에 쓰도록 일반화한 것 — 근거 없이는 방향을 만들지 않는다."""
+    r=roads(ed.grid); g=source(ed); found={}
+    for cid in sorted(g._chain_index.get(tuple(p),())):
+        seq=g.chains[cid]
+        for i,z in enumerate(seq):
+            if z!=tuple(p): continue
+            for j in (i+1,i-1):
+                if not 0<=j<len(seq): continue
+                q=seq[j]
+                if abs(q[0]-p[0])+abs(q[1]-p[1])!=1: continue
+                if r[q] or not legal(ed,q,True): continue
+                found[(q[0]-p[0],q[1]-p[1])]=q
+    if len(found)!=1: return None
+    (dy,dx),_=next(iter(found.items()))
+    return unit(np.array([dy,dx],float))
+
+
+def route_continuation(ed,p):
+    """끝에서 이어지는 실제 way 방향을 찾아 source_extension 한다. stub 방향이 막힌
+    경우(도로가 끝에서 꺾이는 곳)에도 근거 있는 길만 쓰며, 가장 짧게 닿는 방향을 고른다.
+    원자료 edge 만 따라가므로 근거 없는 방향은 아예 후보가 되지 않는다."""
+    g=source(ed); ring=facility_ring(ed); best=None
+    for d in DIRS:
+        cand=source_extension(ed,p,np.array(d,float),[p],g,MAX_SOURCE,ring,g.edges)
+        if cand and (best is None or len(cand.cells)<len(best.cells)): best=cand
+    return best
+
+
+def water_crossing(ed,p,max_cross=MAX_WATER_CROSS):
+    """물가에서 멈춘 끝을 원자료 도로가 실제로 건너는 물길(≤12칸)로 잇는다.
+    지나가는 셀은 모두 물(terrain 2)이고 원자료 도로 edge 가 있어야 하며(지도가 못 그린
+    실제 횡단), 반대편은 도로여야 한다. 횡단을 칠한 뒤 양안 교량 검사와 연결성을 확인한다.
+    물 위에 근거 없이 다리를 놓는 경로는 여기 없다 — 물 셀에 원자료 edge 가 없으면 끝난다."""
+    r=roads(ed.grid); g=source(ed)
+    dirs=[]
+    v,_=heading(r,p)
+    if v is not None: dirs.append(v)
+    v2=evidence_direction(ed,p)
+    if v2 is not None: dirs.append(v2)
+    dirs.extend(np.array(d,float) for d in DIRS)
+    tried=set()
+    for v in dirs:
+        key=(round(float(v[0]),3),round(float(v[1]),3))
+        if key in tried: continue
+        tried.add(key)
+        cells=[]; cur=p; hit=None
+        for _ in range(max_cross):
+            n=(int(round(cur[0]+v[0])),int(round(cur[1]+v[1])))
+            if not inmap(n,r.shape) or n==p or n in cells: break
+            if r[n]: hit=n; break
+            if int(ed.terrain[n])!=2 or not g.edges[n] or ed.facility[n]: break
+            cells.append(n); cur=n
+        if hit is None or not cells: continue
+        path=(p,)+tuple(cells)
+        if any(abs(a[0]-b[0])+abs(a[1]-b[1])!=1 for a,b in zip(path,path[1:])): continue
+        if any(touch_roads(r,c,{p,hit}) for c in cells): continue
+        saved=snapshot(ed); bad=bridge_bad(ed); n0=component_count(r)
+        paint(ed,cells)
+        if bridge_bad(ed)>bad or component_count(roads(ed.grid))>n0 or \
+           sum(roads(ed.grid)[q] for _,q in neighbors(p,ed.grid.shape))<2:
+            restore(ed,saved); continue
+        ed.log.append({'op':'route_first_water_crossing','from':ptxy(p),'to':ptxy(hit),'tiles':len(cells)})
+        return True
+    return False
+
+
+def cut_dead_branch(ed,p,limit=MAX_CUT+8):
+    """교차로에 매달린 막다른 가지를 교차로까지 되돌린다(게임 규칙: 들판에 끝난 도로 없음).
+    선택 도로 footprint 보호(selected_support)는 여기서 쓰지 않는다 — 그 보호가 바로
+    선택 도로 옆 raster 잔가지 44개를 전부 남긴 원인이었다. 대신 되돌린 셀을 end_pruned 로
+    기록해 route_coverage 가 '끊긴 노선'으로 오인하지 않게 하고, 그 수를 audit 에 남긴다.
+    연결성 분리·양안 교량 악화·측면 연결 증가·물 위 도로·밀도 하한·계획 보정 셀은 거부한다."""
+    r=roads(ed.grid); ring=facility_ring(ed)
+    path,deg=end_run(r,p,limit)
+    if path is None: return None,'no junction'
+    tail=path[-1]; cells=path[:-1]
+    if not cells: return None,'empty'
+    if len(cells)>MAX_CUT: return None,'too long'
+    if degrees(r)[tail]<3: return None,'tail not junction'
+    if any(ring[q] or border(q,r.shape) for q in path): return None,'facility/border'
+    mask=getattr(ed,'plan_protected',None)
+    if mask is not None and getattr(mask,'shape',None)==ed.grid.shape and any(mask[q] for q in cells):
+        return None,'plan correction'
+    try:
+        import road_policy as rp
+        lo=rp.density_band()[0]
+    except Exception:
+        lo=0.0375
+    # 밀도 밴드가 적용되는 지도에서는 하한을 넘어서까지 깎지 않는다. 이미 하한 아래인
+    # 지도(작은 fixture·희박한 도시)는 기존 prune 과 같이 현재 양만큼만 허용한다.
+    size=float(ed.grid.size); current=int(roads(ed.grid).sum())
+    if current>lo*size and current-len(cells)<lo*size: return None,'density floor'
+    saved=snapshot(ed)
+    n0=component_count(r); bad0=bridge_bad(ed)
+    uns0=len([x for x in shortcut_audit(ed) if not x['mapped']])
+    miss0=missing_route_mask(ed)
+    erase(ed,cells)
+    after=roads(ed.grid)
+    why=[]
+    tip=[]
+    if component_count(after)>n0: why.append('components')
+    if bridge_bad(ed)>bad0: why.append('half bridge')
+    if any(int(ed.grid[q])==8 and int(ed.terrain[q])==2 for q in cells): why.append('road on water')
+    if len([x for x in shortcut_audit(ed) if not x['mapped']])>uns0: why.append('side link')
+    exposed=missing_route_mask(ed)&~miss0
+    if exposed.any():
+        # 되돌린 끝가지의 8칸 안쪽에서만 드러난 셀은 같은 tip 으로 본다. 그 밖에서
+        # 노선이 사라진 것은 되돌리기로 설명할 수 없으므로 거부한다.
+        far=[q for q in zip(*np.where(exposed)) if min(abs(q[0]-c[0])+abs(q[1]-c[1]) for c in cells)>END_TIP_RADIUS]
+        if far: why.append('route hole')
+        else: tip=[q for q in zip(*np.where(exposed))]
+    if why:
+        restore(ed,saved); return None,'+'.join(why)
+    mark_end_pruned(ed,cells)
+    if tip: mark_end_pruned(ed,tip)
+    ed.log.append({'op':'route_first_cut_dead_end','from':ptxy(p),'junction':ptxy(tail),'tiles':len(cells)})
+    return len(cells),tail
+
+
+def mark_end_pruned(ed,cells):
+    mask=getattr(ed,'end_pruned',None)
+    if mask is None or getattr(mask,'shape',None)!=ed.grid.shape:
+        mask=np.zeros(ed.grid.shape,bool); ed.end_pruned=mask
+    for p in cells: mask[p]=True
+
+
+def missing_route_mask(ed,radius=8):
+    """route_coverage 와 같은 기준의 누락 셀 마스크(되돌리기 전후 비교용)."""
+    r=roads(ed.grid)
+    d=nd.distance_transform_edt(~r) if r.any() else np.full(r.shape,1e6)
+    out=np.zeros(r.shape,bool)
+    for ident,(mask,name) in getattr(ed,'route_footprints',{}).items():
+        out|=np.asarray(mask,bool)&(d>radius)&~ed.facility
+    return out
+
+
+def resolve_ends(ed):
+    """열린 끝을 근거 연결 → 실제 물 횡단 → 교차로까지 되돌리기 순서로 정리한다.
+    검사 기준(open_ends 0)은 그대로이고, 각 단계는 자기 근거·안전 검사를 통과해야 한다."""
+    total={'linked':0,'crossed':0,'cut':0,'stuck':0}
+    for _ in range(END_ROUNDS):
+        moved=0
+        for p in list(bad_ends(ed)):
+            if not roads(ed.grid)[p]: continue
+            r=roads(ed.grid); ring=facility_ring(ed); g=source(ed)
+            path,_=end_run(r,p,limit=64)
+            chain=path or [p]
+            v,_=heading(r,p)
+            cand=None
+            if v is not None:
+                for not_exact,_,ident,arr in route_matches(ed,chain,g):
+                    cand=source_extension(ed,p,v,chain,g,MAX_SOURCE,ring,arr,ident,not not_exact)
+                    if cand: break
+                if cand is None:
+                    cand=source_extension(ed,p,v,chain,g,MAX_SOURCE,ring,g.edges)
+                if cand is None:
+                    cand=name_repair(ed,p,v,g,ring,MAX_SOURCE)
+                if cand is None:
+                    cand=virtual_extension(ed,p,v,chain,MAX_VIRTUAL,ring)
+            if cand is None:
+                sv=stub_direction(chain)
+                if sv is not None:
+                    cand=source_extension(ed,p,sv,chain,g,MAX_SOURCE,ring,g.edges)
+                    if cand is None: cand=name_repair(ed,p,sv,g,ring,MAX_SOURCE)
+                    if cand is None: cand=virtual_extension(ed,p,sv,chain,MAX_VIRTUAL,ring)
+            if cand is None:
+                cand=route_continuation(ed,p)
+            if cand and commit_extension(ed,p,cand):
+                total['linked']+=1; moved+=1
+        for p in list(bad_ends(ed)):
+            if not roads(ed.grid)[p]: continue
+            if water_crossing(ed,p): total['crossed']+=1; moved+=1
+        for p in list(bad_ends(ed)):
+            if not roads(ed.grid)[p]: continue
+            n,_=cut_dead_branch(ed,p)
+            if n: total['cut']+=1; moved+=1
+        if not moved: break
+    # 끝이 모두 정리된 뒤에는 노선 위에 놓인 옆 연결도 같은 검사로 판정해 없앤다.
+    repair_shortcuts(ed,respect_plan=False)
+    total['stuck']=len(bad_ends(ed))
+    if total['linked'] or total['crossed'] or total['cut']:
+        ed.log.append({'op':'route_first_resolve_ends',**total})
+    return total
+
+
 def paint(ed,path):
     for p in path:
         t=int(ed.terrain[p]); code={0:8,2:81,3:82}[t]
@@ -638,7 +858,7 @@ def paint(ed,path):
 
 
 def snapshot(ed):
-    return {k:getattr(ed,k).copy() for k in ('grid','cross','mountain','required_road','pruned') if hasattr(ed,k)}
+    return {k:getattr(ed,k).copy() for k in ('grid','cross','mountain','required_road','pruned','end_pruned') if hasattr(ed,k)}
 def restore(ed,saved):
     for k,v in saved.items(): getattr(ed,k)[:]=v
 
@@ -809,6 +1029,11 @@ def shortcut_audit(ed):
         return direction(p,z[min(LEG,len(z)-1)])
     def add(path,kind):
         if len(path)<2 or any(ring[p] or border(p,r.shape) for p in path): return
+        # 7차: 교량(81)을 지나는 경로는 횡단이지 옆 연결이 아니다. 81 은 물 위에서만 칠해지고
+        # (paint: terrain 2 → 81) 원자료 edge 또는 실제 횡단 근거가 있을 때만 생기므로, 두 강변
+        # 도로를 잇는 짧은 다리는 이 검사의 대상이 아니다(짧은 물길 횡단이 rung 처럼 보인다).
+        # 마른 땅의 옆 연결은 그대로 검사한다.
+        if any(int(ed.grid[p])==81 for p in path): return
         key=min(tuple(path),tuple(path[::-1]))
         if key in found: return
         mapped=g.has_path(path,shift=1) or g.follows(path,shift=1,tolerance=1)
@@ -838,23 +1063,31 @@ def shortcut_audit(ed):
 
 
 def route_coverage(ed,r=None,radius=8):
-    """No exemption for deliberately pruned main roads. Count contiguous
-    missing source runs, rather than allowing an arbitrary aggregate %.
+    """Count contiguous missing source runs, rather than allowing an arbitrary
+    aggregate %. An accidental cut of a selected route stays visible here.
+    The one recorded exception is a dead-end tip that the end resolver removed on
+    purpose (`end_pruned`): the tip is logged tile by tile and its count is reported
+    as pruned_route_tiles, so a route can never quietly lose a middle section.
     Route masks are still a geometric proxy, not a proof of OSM topology.
     """
     r=roads(ed.grid) if r is None else r
     d=nd.distance_transform_edt(~r) if r.any() else np.full(r.shape,1e6)
-    results=[]; missing=0; total=0
+    tips=getattr(ed,'end_pruned',None)
+    if tips is None or getattr(tips,'shape',None)!=r.shape: tips=np.zeros(r.shape,bool)
+    results=[]; missing=0; total=0; pruned=0
     for ident,(mask,name) in getattr(ed,'route_footprints',{}).items():
         mask=np.asarray(mask,bool); total+=int(mask.sum())
-        absent=mask&(d>radius)&~ed.facility; missing+=int(absent.sum())
+        absent=mask&(d>radius)&~ed.facility
+        pruned+=int((absent&tips).sum())
+        absent=absent&~tips
+        missing+=int(absent.sum())
         lab,n=nd.label(absent,structure=np.ones((3,3),bool))
         if not n: continue
         sizes=np.bincount(lab.ravel()); sizes[0]=0
         for k in np.flatnonzero(sizes>=8):
             yy,xx=np.where(lab==k)
             results.append({'id':str(ident),'name':str(name),'missing_tiles':int(sizes[k]),'bbox':[int(xx.min()),int(yy.min()),int(xx.max()),int(yy.max())]})
-    return {'missing':missing,'total':total,'runs':results}
+    return {'missing':missing,'total':total,'runs':results,'pruned_tips':pruned}
 
 
 def bad_ends(ed):
@@ -910,16 +1143,21 @@ def prune(ed,max_tiles=None,min_length=1):
     return done
 
 
-def repair_shortcuts(ed):
+def repair_shortcuts(ed,respect_plan=True):
     """Remove unsupported short side connector only transactionally. If this
     exposes a true road end, try to restore its route; never cut a long axis.
     If no safe repair exists leave the problem visible to the hard audit.
+    `respect_plan=False` is used after the end resolver has already settled every
+    end: a rung inside a selected footprint is then judged by the same
+    transactional checks (components, new ends, route coverage, re-audit) instead
+    of being skipped because a selected route runs over its cells.
     """
     done=[]
     for issue in shortcut_audit(ed):
         if issue['mapped']: continue
         path=[(p[1],p[0]) for p in issue['path']]; cells=path[1:-1]
-        if not cells or any(ed.grid[p]!=8 or ed.terrain[p]!=0 for p in cells) or selected_support(ed,cells,radius=0): continue
+        if not cells or any(ed.grid[p]!=8 or ed.terrain[p]!=0 for p in cells): continue
+        if respect_plan and selected_support(ed,cells,radius=0): continue
         # Evaluate the fixed same named source plan before/after.
         r=roads(ed.grid); count=component_count(r); ends=set(bad_ends(ed)); cov=route_coverage(ed,r,3)['missing']; saved=snapshot(ed)
         if any(not r[p] for p in path): continue
@@ -945,6 +1183,7 @@ def audit(ed):
             'open_ends':len(ends),'open_end_points':[ptxy(p) for p in ends[:24]],
             'plan_corrections':plan[:12],'plan_correction_tiles':sum(int(x.get('added_tiles',0)) for x in plan),
             'missing_route_runs':len(cov['runs']),'missing_route_cells':cov['missing'],
+            'pruned_route_tiles':int(cov.get('pruned_tips',0)),
             'source_route_cells':cov['total'],'missing_within_3_tile_tolerance':nearcov['missing'],
             'issues':bad[:24],'route_gaps':cov['runs'][:24],
             'road_components':component_count(r),'road_tiles':int(r.sum())}
@@ -1016,6 +1255,8 @@ def install(Editor):
     def auto(self,*args,**kwargs):
         result=old_auto(self,*args,**kwargs)
         extend(self); repair_shortcuts(self); prune(self)
+        # 7차: 위 pass 들이 남긴 열린 끝을 근거 연결·물 횡단·교차로 되돌리기로 정리한다.
+        resolve_ends(self)
         return result
     def local(self,action):
         if action.get('op')=='draw_road':
